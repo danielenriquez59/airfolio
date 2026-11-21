@@ -540,7 +540,7 @@ useHead({
             </div>
           </VPanel>
           <!-- Download sits at the row end, so its right-anchored menu always opens inside the row -->
-          <div class="flex flex-wrap items-center gap-2 empty:hidden">
+          <div class="flex flex-col gap-2 empty:hidden sm:flex-row sm:flex-wrap sm:items-center">
             <VButton v-if="airfoil.id" color="primary" @click="showAnalysisModal = true">
               <Icon name="tabler:brain" class="h-4 w-4" aria-hidden="true" />
               Run NN Analysis
@@ -564,10 +564,10 @@ useHead({
             <VDropdown
               v-if="airfoil.upper_x_coordinates && airfoil.upper_y_coordinates && airfoil.lower_x_coordinates && airfoil.lower_y_coordinates && airfoil.upper_surface_nodes && airfoil.lower_surface_nodes"
               right
-              class="ml-auto"
+              class="sm:ml-auto"
             >
               <template #activator>
-                <VDropdownButton as="button" type="button" :class="buttonVariants({ color: 'light', size: 'md' })">
+                <VDropdownButton as="button" type="button" class="w-full sm:w-auto" :class="buttonVariants({ color: 'light', size: 'md' })">
                   <Icon name="heroicons:arrow-down-tray" class="h-4 w-4" aria-hidden="true" />
                   Download
                   <Icon name="heroicons:chevron-down" class="h-4 w-4 text-gray-500" aria-hidden="true" />

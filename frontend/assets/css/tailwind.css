@@ -6,6 +6,13 @@
   body {
     @apply bg-gray-50 text-gray-900 antialiased;
   }
+
+  /* !important beats Hammer's inline touch-action: none; vertical drags scroll the page, horizontal pan and pinch still reach the chart */
+  @media (pointer: coarse) {
+    canvas {
+      touch-action: pan-y !important;
+    }
+  }
 }
 
 @layer components {

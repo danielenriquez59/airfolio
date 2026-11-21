@@ -146,7 +146,7 @@ const href = computed(() => airfoil.value?.name ? `/airfoils/${encodeURIComponen
         {{ airfoil.description }}
       </p>
 
-      <dl v-if="airfoil" class="mt-auto grid grid-cols-2 gap-x-3 gap-y-1.5 border-t border-gray-100 pt-2">
+      <dl v-if="airfoil" class="mt-auto flex flex-wrap justify-between gap-x-3 gap-y-1.5 border-t border-gray-100 pt-2 sm:grid sm:grid-cols-2">
         <div class="min-w-0">
           <dt class="data-label">
             Thickness

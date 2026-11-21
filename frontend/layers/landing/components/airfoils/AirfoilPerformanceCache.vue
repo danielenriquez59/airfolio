@@ -319,14 +319,15 @@ onUnmounted(() => {
   >
     <template #actions>
       <slot name="actions" />
-      <template v-if="filteredEntries.length > 0">
+      <!-- Hidden on mobile: the table header checkbox does the same job -->
+      <div v-if="filteredEntries.length > 0" class="hidden sm:contents">
         <VButton type="button" variant="ghost" color="light" size="sm" @click="selectAll">
           Select all
         </VButton>
         <VButton type="button" variant="ghost" color="light" size="sm" @click="deselectAll">
           Deselect all
         </VButton>
-      </template>
+      </div>
     </template>
 
     <VStateBlock v-if="loading" variant="loading" />

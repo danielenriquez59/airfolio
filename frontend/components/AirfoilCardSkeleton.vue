@@ -23,7 +23,7 @@ const aspectRatio = 5
         <div class="h-5 w-14 animate-pulse rounded-full bg-gray-200" />
       </div>
       <div class="h-4 w-3/4 animate-pulse rounded bg-gray-100" />
-      <div class="mt-auto grid grid-cols-2 gap-x-3 gap-y-1.5 border-t border-gray-100 pt-2">
+      <div class="mt-auto flex flex-wrap justify-between gap-x-3 gap-y-1.5 border-t border-gray-100 pt-2 sm:grid sm:grid-cols-2">
         <div v-for="i in 4" :key="i">
           <div class="h-4 w-14 animate-pulse rounded bg-gray-100" />
           <div class="mt-0.5 h-5 w-12 animate-pulse rounded bg-gray-200" />
