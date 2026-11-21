@@ -74,6 +74,8 @@ interface Props {
   tickStep?: number
   /** With a numeric aspectRatio and no ticks, widen the y range so one x unit equals one y unit on screen */
   equalScale?: boolean
+  /** Render only the SVG outline (no Chart.js, zoom or tooltips) */
+  static?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -87,6 +89,7 @@ const props = withDefaults(defineProps<Props>(), {
   showTicks: false,
   tickStep: 0.1,
   equalScale: false,
+  static: false,
 })
 
 // Chart instance reference for zoom reset
@@ -226,11 +229,72 @@ const calculatedAspectRatio = computed(() => {
   return props.aspectRatio
 })
 
-const chartOptions = computed(() => {
+// Axis limits drawn by the chart; the SVG outline uses the same box
+const axisLimits = computed(() => {
   const ranges = axisRanges.value
   const equal = props.equalScale && typeof props.aspectRatio === 'number' && !props.showTicks
   const ySpan = equal ? Math.max(ranges.yMax - ranges.yMin, (ranges.xMax - ranges.xMin) / (props.aspectRatio as number)) : 0
   const yMid = (ranges.yMin + ranges.yMax) / 2
+  return {
+    equal,
+    ySpan,
+    yMid,
+    xMin: props.showTicks ? 0 : ranges.xMin,
+    xMax: props.showTicks ? 1 : ranges.xMax,
+    yMin: equal ? yMid - ySpan / 2 : props.showTicks
+      ? Math.floor(ranges.yMin / props.tickStep) * props.tickStep
+      : (props.aspectRatio === null ? ranges.yMin : ranges.yMin - 0.001),
+    yMax: equal ? yMid + ySpan / 2 : props.showTicks
+      ? Math.ceil(ranges.yMax / props.tickStep) * props.tickStep
+      : (props.aspectRatio === null ? ranges.yMax : ranges.yMax + 0.001),
+  }
+})
+
+// Server-rendered outline: same datasets, colours and box as the chart, so it shows before JS loads
+const outline = computed(() => {
+  const { xMin, xMax, yMin, yMax } = axisLimits.value
+  const dx = xMax - xMin
+  const dy = yMax - yMin
+  if (!(dx > 0 && dy > 0 && Number.isFinite(dx) && Number.isFinite(dy)))
+    return null
+  const paths = chartData.value.datasets
+    .map((ds: any) => ({
+      d: outlinePath(ds.data, ds.fill),
+      stroke: ds.borderColor,
+      fill: ds.fill ? ds.backgroundColor : 'none',
+      dash: ds.borderDash?.join(' '),
+    }))
+    .filter((p: { d: string }) => p.d)
+  if (!paths.length)
+    return null
+  return {
+    viewBox: `${xMin} ${-yMax} ${dx} ${dy}`,
+    paths,
+    zeroLine: (yMin < 0 && yMax > 0) ? `M${xMin} 0H${xMax}` : null,
+  }
+})
+
+// Used both as the ClientOnly fallback and as the whole plot in static mode
+function Outline() {
+  const o = outline.value
+  if (!o)
+    return null
+  const line = { 'vector-effect': 'non-scaling-stroke' }
+  return h('svg', {
+    'viewBox': o.viewBox,
+    'preserveAspectRatio': 'none',
+    'aria-hidden': 'true',
+    'class': 'block w-full',
+    'style': props.height ? { height: '100%' } : { aspectRatio: String(calculatedAspectRatio.value) },
+  }, [
+    o.zeroLine && h('path', { ...line, 'd': o.zeroLine, 'stroke': chartColors.border, 'stroke-width': 1, 'stroke-dasharray': '5 5' }),
+    ...o.paths.map(p => h('path', { ...line, 'd': p.d, 'stroke': p.stroke, 'stroke-width': 2, 'stroke-dasharray': p.dash, 'fill': p.fill, 'stroke-linejoin': 'round' })),
+  ])
+}
+
+const chartOptions = computed(() => {
+  const ranges = axisRanges.value
+  const { equal, ySpan, yMid } = axisLimits.value
 
   return {
     responsive: true,
@@ -300,8 +364,8 @@ const chartOptions = computed(() => {
       x: {
         type: 'linear' as const,
         position: 'bottom' as const,
-        min: props.showTicks ? 0 : ranges.xMin,
-        max: props.showTicks ? 1 : ranges.xMax,
+        min: axisLimits.value.xMin,
+        max: axisLimits.value.xMax,
         ...themedAxis(),
         grid: {
           display: props.showGrid,
@@ -321,12 +385,8 @@ const chartOptions = computed(() => {
       },
       y: {
         type: 'linear' as const,
-        min: equal ? yMid - ySpan / 2 : props.showTicks
-          ? Math.floor(ranges.yMin / props.tickStep) * props.tickStep
-          : (props.aspectRatio === null ? ranges.yMin : ranges.yMin - 0.001),
-        max: equal ? yMid + ySpan / 2 : props.showTicks
-          ? Math.ceil(ranges.yMax / props.tickStep) * props.tickStep
-          : (props.aspectRatio === null ? ranges.yMax : ranges.yMax + 0.001),
+        min: axisLimits.value.yMin,
+        max: axisLimits.value.yMax,
         ...themedAxis(),
         grid: {
           display: props.showGrid,
@@ -368,42 +428,45 @@ watch(() => props.showPointsOnHover, (newVal) => {
 </script>
 
 <template>
-  <ClientOnly>
-    <div class="w-full">
-      <!-- Control Buttons - Above Chart -->
-      <div v-if="zoomable || showMarkerToggle" class="hidden sm:flex gap-2 justify-end mb-2">
-        <VButton
-          v-if="zoomable"
-          type="button"
-          color="light"
-          size="sm"
-          @click="resetZoom"
-        >
-          <Icon name="heroicons:arrows-pointing-out" class="h-4 w-4" aria-hidden="true" />
-          <span>Reset Zoom</span>
-        </VButton>
-        <VButton
-          v-if="showMarkerToggle"
-          type="button"
-          color="light"
-          size="sm"
-          :aria-pressed="showMarkers"
-          @click="toggleMarkers"
-        >
-          <Icon :name="showMarkers ? 'heroicons:eye-slash' : 'heroicons:eye'" class="h-4 w-4" aria-hidden="true" />
-          <span>{{ showMarkers ? 'Hide Markers' : 'Show Markers' }}</span>
-        </VButton>
-      </div>
+  <div class="w-full">
+    <!-- Control Buttons - Above Chart -->
+    <div v-if="!props.static && (zoomable || showMarkerToggle)" class="hidden sm:flex gap-2 justify-end mb-2">
+      <VButton
+        v-if="zoomable"
+        type="button"
+        color="light"
+        size="sm"
+        @click="resetZoom"
+      >
+        <Icon name="heroicons:arrows-pointing-out" class="h-4 w-4" aria-hidden="true" />
+        <span>Reset Zoom</span>
+      </VButton>
+      <VButton
+        v-if="showMarkerToggle"
+        type="button"
+        color="light"
+        size="sm"
+        :aria-pressed="showMarkers"
+        @click="toggleMarkers"
+      >
+        <Icon :name="showMarkers ? 'heroicons:eye-slash' : 'heroicons:eye'" class="h-4 w-4" aria-hidden="true" />
+        <span>{{ showMarkers ? 'Hide Markers' : 'Show Markers' }}</span>
+      </VButton>
+    </div>
 
-      <!-- Chart Container -->
-      <div class="relative overflow-hidden" :style="props.height ? { height: `${props.height}px`, maxHeight: `${props.height}px` } : {}">
+    <!-- Chart Container -->
+    <div class="relative overflow-hidden" :style="props.height ? { height: `${props.height}px`, maxHeight: `${props.height}px` } : {}">
+      <ClientOnly v-if="!props.static">
         <Scatter
           ref="chartRef"
           :data="chartData"
           :options="chartOptions"
         />
-      </div>
+        <template #fallback>
+          <Outline />
+        </template>
+      </ClientOnly>
+      <Outline v-else />
     </div>
-  </ClientOnly>
+  </div>
 </template>
-

@@ -10,6 +10,22 @@
   # Ensure Node version is compatible
   NODE_VERSION = "20"
 
+# Content-hashed build files. Matched by extension so /_nuxt/builds/latest.json (not hashed, polled for new deploys) is never covered
+[[headers]]
+  for = "/_nuxt/*.js"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/_nuxt/*.css"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/_nuxt/*.woff2"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
 # Old URL of the 2D analysis page; must stay above the SPA fallback (query string is kept)
 [[redirects]]
   from = "/tools/mfoil"

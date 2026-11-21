@@ -6,24 +6,33 @@ import type { Database } from '~/types/database.types'
 type Category = Database['public']['Tables']['categories']['Row']
 type Airfoil = Database['public']['Tables']['airfoils']['Row']
 
+// Shared by every caller (public data); cleared on failure and after any category write
+let categoriesRequest: Promise<Category[]> | null = null
+
 export const useCategories = () => {
   const supabase = useSupabaseClient<Database>()
 
   /**
    * Fetch all categories
    */
-  const fetchCategories = async (): Promise<Category[]> => {
-    const { data, error } = await supabase
-      .from('categories')
-      .select('*')
-      .order('name', { ascending: true })
+  const fetchCategories = (): Promise<Category[]> => {
+    categoriesRequest ??= (async () => {
+      const { data, error } = await supabase
+        .from('categories')
+        .select('*')
+        .order('name', { ascending: true })
 
-    if (error) {
-      console.error('Error fetching categories:', error)
+      if (error) {
+        console.error('Error fetching categories:', error)
+        throw error
+      }
+
+      return data || []
+    })().catch((error) => {
+      categoriesRequest = null
       throw error
-    }
-
-    return data || []
+    })
+    return categoriesRequest
   }
 
   /**
@@ -41,6 +50,7 @@ export const useCategories = () => {
       })
       .select()
       .single()
+    categoriesRequest = null
 
     if (error) {
       console.error('Error creating category:', error)
@@ -67,6 +77,7 @@ export const useCategories = () => {
       .eq('id', id)
       .select()
       .single()
+    categoriesRequest = null
 
     if (error) {
       console.error('Error updating category:', error)
@@ -81,6 +92,7 @@ export const useCategories = () => {
    */
   const deleteCategory = async (id: string): Promise<void> => {
     const { data, error } = await supabase.from('categories').delete().eq('id', id).select('id')
+    categoriesRequest = null
 
     if (error) {
       console.error('Error deleting category:', error)

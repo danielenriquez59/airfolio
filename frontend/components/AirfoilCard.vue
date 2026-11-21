@@ -102,8 +102,7 @@ const href = computed(() => airfoil.value?.name ? `/airfoils/${encodeURIComponen
         :lower-y="airfoil.lower_y_coordinates"
         :name="thumbnail ? undefined : getDisplayName(airfoil)"
         :aspect-ratio="aspectRatio"
-        :show-grid="!thumbnail"
-        :show-legend="false"
+        static
       />
       <div
         v-else
