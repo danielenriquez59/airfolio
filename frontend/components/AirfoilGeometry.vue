@@ -171,7 +171,8 @@ const chartData = computed(() => {
       pointHoverBackgroundColor: 'rgb(255, 255, 255)',
       borderWidth: 2,
       tension: 0.1,
-      fill: true,
+      // 'origin' clips the fill to the x-span between the first and last points, both at the trailing edge, so nothing draws
+      fill: 'shape',
     })
   }
 
@@ -280,16 +281,19 @@ function Outline() {
   if (!o)
     return null
   const line = { 'vector-effect': 'non-scaling-stroke' }
-  return h('svg', {
+  // Pixel padding, not a viewBox margin: x and y scale differently, and the stroke must not be clipped
+  return h('div', {
+    class: 'w-full p-1',
+    style: props.height ? { height: '100%' } : { aspectRatio: String(calculatedAspectRatio.value) },
+  }, h('svg', {
     'viewBox': o.viewBox,
     'preserveAspectRatio': 'none',
     'aria-hidden': 'true',
-    'class': 'block w-full',
-    'style': props.height ? { height: '100%' } : { aspectRatio: String(calculatedAspectRatio.value) },
+    'class': 'block h-full w-full overflow-visible',
   }, [
     o.zeroLine && h('path', { ...line, 'd': o.zeroLine, 'stroke': chartColors.border, 'stroke-width': 1, 'stroke-dasharray': '5 5' }),
     ...o.paths.map(p => h('path', { ...line, 'd': p.d, 'stroke': p.stroke, 'stroke-width': 2, 'stroke-dasharray': p.dash, 'fill': p.fill, 'stroke-linejoin': 'round' })),
-  ])
+  ]))
 }
 
 const chartOptions = computed(() => {
