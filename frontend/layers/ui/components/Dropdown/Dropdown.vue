@@ -49,7 +49,7 @@ withDefaults(
       <MenuItems
         class="
           absolute
-          z-10
+          z-20
           p-1
           w-56
           mt-2
