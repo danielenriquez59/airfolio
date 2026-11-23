@@ -340,7 +340,7 @@ onUnmounted(() => {
     <VStateBlock v-else-if="filteredEntries.length === 0" title="No entries match the selected filters" icon="heroicons:funnel" />
 
     <!-- Table -->
-    <div v-else class="relative max-h-72 overflow-auto" data-filter-table>
+    <div v-else class="relative m-4 max-h-72 overflow-auto rounded-lg border border-gray-200 sm:m-5" data-filter-table>
       <table class="w-full text-sm">
         <!-- Header Row with Filter Icons -->
         <thead class="sticky top-0 z-10 bg-gray-50 shadow-[inset_0_-1px_0] shadow-gray-200">
@@ -376,9 +376,6 @@ onUnmounted(() => {
                 </button>
               </div>
             </th>
-            <th scope="col" class="data-label px-4 py-2 text-right">
-              Cached
-            </th>
           </tr>
         </thead>
         <!-- Data Rows -->
@@ -399,9 +396,6 @@ onUnmounted(() => {
             </td>
             <td v-for="col in columns" :key="col.key" class="num px-4 py-2 text-right text-gray-900">
               {{ col.get(entry.inputs) !== null ? col.format(col.get(entry.inputs)!) : 'N/A' }}
-            </td>
-            <td class="num whitespace-nowrap px-4 py-2 text-right text-gray-600">
-              {{ entry.created_at ? new Date(entry.created_at).toLocaleDateString() : 'N/A' }}
             </td>
           </tr>
         </tbody>

@@ -418,8 +418,8 @@ useHead({
     </VStateBlock>
 
     <!-- Airfoil Details -->
-    <div v-else-if="airfoil" class="space-y-6">
-      <PageHeader :title="getDisplayName(airfoil).toUpperCase()" :subtitle="airfoil.description || undefined" class="!mb-0">
+    <div v-else-if="airfoil" class="space-y-4">
+      <PageHeader :title="getDisplayName(airfoil).toUpperCase()" class="!mb-0">
         <template #eyebrow>
           <div class="flex flex-wrap items-center gap-2">
             <nav aria-label="Breadcrumb">
@@ -444,9 +444,9 @@ useHead({
         </template>
       </PageHeader>
 
-      <div class="grid grid-cols-1 gap-6 lg:grid-cols-3">
+      <div class="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <!-- Geometry plot / Bezier fit, with the parameters below (visible on both tabs) -->
-        <div class="flex min-w-0 flex-col gap-4 lg:col-span-2">
+        <div class="flex min-w-0 flex-col gap-3 lg:col-span-2">
           <VPanel>
             <div class="-mx-4 -mt-4 mb-4 flex gap-2 border-b border-gray-200 px-4 sm:-mx-5 sm:-mt-5 sm:mb-5 sm:px-5">
               <button
@@ -539,8 +539,8 @@ useHead({
               </dl>
             </div>
           </VPanel>
-          <!-- Download sits at the row end, so its right-anchored menu always opens inside the row -->
-          <div class="flex flex-col gap-2 empty:hidden sm:flex-row sm:flex-wrap sm:items-center">
+          <!-- Controls share the row equally; Download stays last, so its right-anchored menu always opens inside the row -->
+          <div class="flex flex-col gap-2 empty:hidden sm:flex-row sm:flex-wrap sm:items-center sm:[&>*]:flex-1">
             <VButton v-if="airfoil.id" color="primary" @click="showAnalysisModal = true">
               <Icon name="tabler:brain" class="h-4 w-4" aria-hidden="true" />
               Run NN Analysis
@@ -564,10 +564,9 @@ useHead({
             <VDropdown
               v-if="airfoil.upper_x_coordinates && airfoil.upper_y_coordinates && airfoil.lower_x_coordinates && airfoil.lower_y_coordinates && airfoil.upper_surface_nodes && airfoil.lower_surface_nodes"
               right
-              class="sm:ml-auto"
             >
               <template #activator>
-                <VDropdownButton as="button" type="button" class="w-full sm:w-auto" :class="buttonVariants({ color: 'light', size: 'md' })">
+                <VDropdownButton as="button" type="button" class="w-full":class="buttonVariants({ color: 'light', size: 'md' })">
                   <Icon name="heroicons:arrow-down-tray" class="h-4 w-4" aria-hidden="true" />
                   Download
                   <Icon name="heroicons:chevron-down" class="h-4 w-4 text-gray-500" aria-hidden="true" />
@@ -588,7 +587,7 @@ useHead({
         </div>
 
         <!-- Points and details: on lg+ the column takes the row height set by the left cell (geometry + buttons) -->
-        <div class="flex min-w-0 flex-col gap-6">
+        <div class="flex min-w-0 flex-col gap-4">
           <!-- lg+: flush body is a relative flex-1 box; the scroller is absolute so the table never makes the row taller -->
           <VPanel
             v-if="coordinateTableData.length > 0"
@@ -663,8 +662,16 @@ useHead({
               </table>
             </div>
           </VPanel>
-          <VPanel v-if="category || airfoil.source_url || airfoil.created_at" title="Details">
+          <VPanel v-if="airfoil.description || category || airfoil.source_url || airfoil.created_at" title="Details">
             <dl class="space-y-4 text-sm">
+              <div v-if="airfoil.description">
+                <dt class="data-label">
+                  Description
+                </dt>
+                <dd tabindex="0" class="mt-1 max-h-24 overflow-y-auto rounded text-gray-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500">
+                  {{ airfoil.description }}
+                </dd>
+              </div>
               <div v-if="category">
                 <dt class="data-label">
                   Category

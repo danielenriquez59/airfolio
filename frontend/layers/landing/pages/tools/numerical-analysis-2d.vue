@@ -551,7 +551,7 @@ function downloadCSV() {
             <VStateBlock v-else-if="!withResults.some(s => s.visible)" icon="heroicons:eye-slash" title="All airfoils are hidden" description="Turn an airfoil back on above to plot it." />
             <!-- v-if, not v-show: charts mount when their tab is visible, so canvases never size to zero -->
             <template v-else-if="tab === 'polars'">
-              <AirfoilPolarPlots v-if="polarData.length" :performance-data="polarData" :show-explanation="false" :show-legend="false" />
+              <AirfoilPolarPlots v-if="polarData.length" :performance-data="polarData" :show-legend="false" />
               <VStateBlock v-else icon="heroicons:chart-bar" title="No converged points yet" />
             </template>
             <div v-else-if="selectedAlpha !== undefined" class="space-y-4">
