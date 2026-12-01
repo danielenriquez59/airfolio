@@ -285,6 +285,17 @@ def get_airfoil_coordinates(name_or_id: str):
     }
 
 
+IN_FILTER_CHUNK = 100  # .in_() values travel in the URL; ~400 sha256 hashes in one URL is rejected by Supabase
+
+
+def select_in(table: str, columns: str, column: str, values: list) -> list:
+    """Run select(columns).in_(column, values) in chunks and return all rows."""
+    rows = []
+    for i in range(0, len(values), IN_FILTER_CHUNK):
+        rows += supabase.table(table).select(columns).in_(column, values[i:i + IN_FILTER_CHUNK]).execute().data or []
+    return rows
+
+
 @app.post("/api/analyze", response_model=AnalysisResponse)
 def analyze(request: AnalysisRequest):
     """
@@ -300,13 +311,13 @@ def analyze(request: AnalysisRequest):
 
     try:
         # Names only here: coordinates are fetched below for cache misses alone
-        response = supabase.table('airfoils').select('id, name').in_('id', request.airfoil_ids).execute()
+        airfoil_rows = select_in('airfoils', 'id, name', 'id', request.airfoil_ids)
 
-        if not response.data:
+        if not airfoil_rows:
             # 500 for one id: the status the old single-airfoil path returned
             raise HTTPException(status_code=500 if single else 404, detail="No airfoils found with the provided IDs")
 
-        airfoil_map = {airfoil['id']: airfoil for airfoil in response.data}
+        airfoil_map = {airfoil['id']: airfoil for airfoil in airfoil_rows}
         missing_ids = set(request.airfoil_ids) - set(airfoil_map)
         if missing_ids:
             raise HTTPException(
@@ -328,12 +339,13 @@ def analyze(request: AnalysisRequest):
         try:
             # The hash includes the airfoil id, so querying by hash returns only this condition's rows
             # (querying by airfoil_id pulled every cached condition and hit PostgREST's 1000-row cap)
-            cache_response = supabase.table('performance_cache').select(
-                'airfoil_id, cond_hash, outputs'
-            ).in_('cond_hash', [cond_hash for _, cond_hash in airfoil_hash_map.values()]).execute()
+            cache_rows_found = select_in(
+                'performance_cache', 'airfoil_id, cond_hash, outputs',
+                'cond_hash', [cond_hash for _, cond_hash in airfoil_hash_map.values()],
+            )
 
             expected_pairs = {(airfoil_id, cond_hash) for airfoil_id, (_, cond_hash) in airfoil_hash_map.items()}
-            for cached_item in cache_response.data or []:
+            for cached_item in cache_rows_found:
                 if (cached_item['airfoil_id'], cached_item['cond_hash']) in expected_pairs:
                     cache_lookup[cached_item['airfoil_id']] = cached_item['outputs']
         except Exception as cache_error:
@@ -342,10 +354,11 @@ def analyze(request: AnalysisRequest):
 
         missed_ids = [i for i in request.airfoil_ids if i not in cache_lookup]
         if missed_ids:
-            coords_response = supabase.table('airfoils').select(
-                'id, upper_x_coordinates, upper_y_coordinates, lower_x_coordinates, lower_y_coordinates'
-            ).in_('id', missed_ids).execute()
-            airfoil_map = {airfoil['id']: airfoil for airfoil in coords_response.data}
+            coords_rows = select_in(
+                'airfoils', 'id, upper_x_coordinates, upper_y_coordinates, lower_x_coordinates, lower_y_coordinates',
+                'id', missed_ids,
+            )
+            airfoil_map = {airfoil['id']: airfoil for airfoil in coords_rows}
 
         comparison_results = {}
         cache_rows = []

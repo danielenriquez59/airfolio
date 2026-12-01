@@ -236,8 +236,8 @@ const loadAnalysisData = async () => {
         error.value = 'Please select at least one airfoil to analyze.'
         return
       }
-      if (preAnalysisSelectedAirfoils.value.length > 300) {
-        error.value = 'Maximum 300 airfoils allowed. Please select fewer airfoils.'
+      if (preAnalysisSelectedAirfoils.value.length > 400) {
+        error.value = 'Maximum 400 airfoils allowed. Please select fewer airfoils.'
         return
       }
 
@@ -460,7 +460,7 @@ const canRunAnalysis = computed(() => {
   if (selectionMode.value === 'specific') {
     // For specific mode, check selection constraints
     const selectedCount = preAnalysisSelectedAirfoils.value.length
-    return selectedCount > 0 && selectedCount <= 300
+    return selectedCount > 0 && selectedCount <= 400
   } else {
     // For 'all' mode, check matched count
     return matchedCount.value > 0
@@ -641,7 +641,7 @@ onMounted(async () => {
           <CompareAirfoilSelectionPanel
             v-model="preAnalysisSelectedAirfoils"
             :airfoils="displayedAirfoils"
-            :max-selection="300"
+            :max-selection="400"
             :is-loading="isLoadingFilteredList"
           />
         </div>
@@ -693,7 +693,7 @@ onMounted(async () => {
           <Icon name="heroicons:exclamation-circle" class="mt-0.5 h-4 w-4 shrink-0 text-warning-600" aria-hidden="true" />
           <span v-if="selectionMode === 'specific'">
             <span v-if="preAnalysisSelectedAirfoils.length === 0">Please select at least one airfoil to analyze.</span>
-            <span v-else-if="preAnalysisSelectedAirfoils.length > 300">Maximum 300 airfoils allowed. Please select fewer airfoils.</span>
+            <span v-else-if="preAnalysisSelectedAirfoils.length > 400">Maximum 400 airfoils allowed. Please select fewer airfoils.</span>
             <span v-else-if="!paramsValid">Please fill in all analysis parameters with valid values.</span>
           </span>
           <span v-else>
