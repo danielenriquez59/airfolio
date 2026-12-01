@@ -35,7 +35,7 @@ const iconClass = computed(() => sizeClasses[props.size].icon)
     <!-- Paper plane icon positioned behind the text -->
     <img
       src="/paper-plane.svg"
-      alt=""
+      alt="Paper plane"
       aria-hidden="true"
       class="absolute z-0 opacity-60 transform -translate-x-1/2 -translate-y-1/4"
       :class="iconClass"

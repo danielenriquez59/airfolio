@@ -8,7 +8,7 @@ useHead({
   meta: [
     {
       name: 'description',
-      content: 'Search, analyze, and compare airfoil performance with AI-powered NeuralFoil analysis. Access a comprehensive database of airfoils with advanced filtering and visualization.'
+      content: 'Search, analyze and compare airfoils: filter 2,000+ shapes by thickness and camber, then run NeuralFoil polars at your own Reynolds and Mach numbers.'
     }
   ]
 })
