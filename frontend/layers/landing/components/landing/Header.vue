@@ -35,7 +35,6 @@ const navigation = computed<NavigationItem[]>(() => [
       { title: 'Upload', to: '/upload' },
       { title: 'Airfoil Generator', to: '/tools/airfoil-generator' },
       { title: 'Airfoil Designer', to: '/tools/airfoil-designer' },
-      { title: 'Bezier Fit', to: '/tools/bezier-fit' },
       { divider: true },
       { header: 'Structures' },
       { title: 'Structural Loading Calculator', to: '/tools/schrenk-calculator' },

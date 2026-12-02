@@ -4,9 +4,10 @@ import type { CSTParameters } from '~/composables/useCSTParameters'
 import { fitCSTToGeometry, generateCSTCoordinates } from '~/composables/useCSTParameters'
 import { exportCSTParameters } from '~/composables/useCSTExport'
 import { exportCoordinates } from '~/composables/useNACAExport'
+import { type BezierFitResponse, reparametrizeBezierPoints } from '~/composables/useBezierFit'
 import type { Database } from '~/types/database.types'
 import { AIRFOIL_FAMILIES, defaultCSTWeights } from '~/utils/airfoilFamilies'
-import { type Conditions, type DesignSnapshot, MAX_SNAPSHOTS, type Polar, addSnapshot, angleCount, blendCST, cloneParams, isUnsaved, parseSavedDesign, polarStats, runKey } from '~/utils/airfoilDesigner'
+import { type Conditions, type Design, type DesignSnapshot, MAX_SNAPSHOTS, type Polar, addSnapshot, angleCount, blendCST, cloneParams, isBezier, isUnsaved, parseSavedDesign, polarStats, runKey } from '~/utils/airfoilDesigner'
 import { tabButtonClasses } from '~/layers/ui/utils/buttons'
 import AirfoilPolarPlots from '~/components/analysis/AirfoilPolarPlots.vue'
 import SparAirfoilSelector from '~/layers/landing/components/spar/SparAirfoilSelector.vue'
@@ -18,10 +19,10 @@ definePageMeta({
 })
 
 useSeoMeta({
-  title: 'Airfoil Designer - Perturb CST Weights and Compare Polars',
-  description: 'Fit CST weights to an airfoil, change them, and see the effect on lift, drag and moment. Save design snapshots and compare their polars with NeuralFoil or the mfoil panel solver.',
-  ogTitle: 'Airfoil Designer - Perturb CST Weights and Compare Polars',
-  ogDescription: 'Fit CST weights to an airfoil, change them, and compare the polars of each design snapshot with NeuralFoil or mfoil.',
+  title: 'Airfoil Designer - Edit CST Weights or Bezier Control Points and Compare Polars',
+  description: 'Fit CST weights or Bezier curves to an airfoil, change them, and see the effect on lift, drag and moment. Save design snapshots and compare their polars with NeuralFoil or the mfoil panel solver.',
+  ogTitle: 'Airfoil Designer - Edit CST Weights or Bezier Control Points and Compare Polars',
+  ogDescription: 'Fit CST weights or Bezier curves to an airfoil, change them, and compare the polars of each design snapshot with NeuralFoil or mfoil.',
   ogType: 'website',
   twitterCard: 'summary_large_image',
 })
@@ -31,12 +32,16 @@ type Solver = 'neural' | 'mfoil'
 const STORAGE_KEY = 'airfolio-airfoil-designer'
 const MFOIL_MAX_ANGLES = 100 // same limit as the Numerical Analysis 2D page
 const NEURAL_MAX_ANGLES = 200 // TRANSIENT_MAX_ANGLES in backend/main.py
+const METHODS = [{ key: 'bezier', label: 'Bezier fit' }, { key: 'cst', label: 'CST' }] as const
 const SOLVERS: { key: Solver; label: string }[] = [{ key: 'neural', label: 'NeuralFoil' }, { key: 'mfoil', label: 'mfoil' }]
 
 const config = useRuntimeConfig()
 
-// The design being edited, and the frozen snapshots it is compared with
+// The design being edited (CST weights or a Bezier fit), and the frozen snapshots it is compared with
+const method = ref<'cst' | 'bezier'>('bezier')
 const params = ref<CSTParameters>(cloneParams(AIRFOIL_FAMILIES.cst.defaults))
+const bezierFit = ref<BezierFitResponse | null>(null)
+const current = computed<Design | null>(() => method.value === 'cst' ? params.value : bezierFit.value)
 const snapshots = ref<DesignSnapshot[]>([])
 const lastConditions = ref<Conditions>() // flow conditions of the last run, restored into the panel
 
@@ -49,6 +54,8 @@ onMounted(() => {
       params.value = saved.params
       snapshots.value = saved.snapshots
       lastConditions.value = saved.conditions
+      bezierFit.value = saved.bezier ?? null
+      method.value = saved.method ?? 'cst' // saved before Bezier existed: a CST design
     }
   }
   catch {
@@ -56,11 +63,11 @@ onMounted(() => {
   }
   loaded.value = true
 })
-watch([params, snapshots, lastConditions], () => {
+watch([method, params, bezierFit, snapshots, lastConditions], () => {
   if (!loaded.value)
     return
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ params: params.value, snapshots: snapshots.value, conditions: lastConditions.value }))
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ method: method.value, params: params.value, bezier: bezierFit.value, snapshots: snapshots.value, conditions: lastConditions.value }))
   }
   catch {
     // storage full or blocked: the page still works, just without saving
@@ -71,7 +78,7 @@ watch([params, snapshots, lastConditions], () => {
 const pending = ref<{ action: 'load' | 'delete'; snapshot: DesignSnapshot } | { action: 'blend' }>()
 
 // Blend two catalog airfoils into the current design. The pickers are not saved.
-const { fetchAirfoilGeometry } = useAirfoils()
+const { fetchAirfoilGeometry, fetchAirfoilByName } = useAirfoils()
 const blendA = ref<Airfoil | null>(null)
 const blendB = ref<Airfoil | null>(null)
 const blendPct = ref(50)
@@ -88,6 +95,64 @@ const blendActive = computed(() => paramsJson.value === blendApplied.value)
 // Default weights set by a count change made while the blend was active; replaced by the blend when the refit lands
 const blendHold = ref<string>()
 const blendKeeps = computed(() => blendActive.value || paramsJson.value === blendHold.value)
+
+// Catalog airfoil the Bezier fit starts from. Not saved.
+const bezierSource = ref<Airfoil | null>(null)
+const bezierGeometry = shallowRef<{ upperX: number[]; upperY: number[]; lowerX: number[]; lowerY: number[]; name: string }>()
+const bezierError = ref<string | null>(null)
+const isBezierLoading = ref(false)
+let bezierToken = 0 // drops a geometry that lands after another pick
+watch(bezierSource, async (a) => {
+  const token = ++bezierToken
+  bezierError.value = null
+  isBezierLoading.value = !!a
+  if (!a) {
+    bezierGeometry.value = undefined
+    return
+  }
+  try {
+    const g = await fetchAirfoilGeometry(a.id)
+    if (token !== bezierToken)
+      return
+    if (!g?.upper_x_coordinates?.length || !g.lower_x_coordinates?.length)
+      throw new Error('This airfoil has no geometry data.')
+    bezierGeometry.value = {
+      upperX: g.upper_x_coordinates,
+      upperY: g.upper_y_coordinates ?? [],
+      lowerX: g.lower_x_coordinates,
+      lowerY: g.lower_y_coordinates ?? [],
+      name: a.display_name || a.name,
+    }
+  }
+  catch (err: any) {
+    if (token === bezierToken) {
+      bezierError.value = err?.message || 'Could not load the airfoil.'
+      bezierGeometry.value = undefined
+    }
+  }
+  finally {
+    if (token === bezierToken)
+      isBezierLoading.value = false
+  }
+})
+// Bezier starts from NACA 0012 until the user picks an airfoil; waits for the restore so a saved CST method skips it
+watch([loaded, method], async () => {
+  if (!loaded.value || method.value !== 'bezier' || bezierSource.value)
+    return
+  try {
+    const a = await fetchAirfoilByName('naca0012')
+    if (bezierSource.value)
+      return // the user picked one while this was loading
+    if (a)
+      bezierSource.value = a
+    else
+      bezierError.value = 'Default airfoil NACA 0012 was not found.'
+  }
+  catch (err: any) {
+    if (!bezierSource.value)
+      bezierError.value = err?.message || 'Could not load the default airfoil NACA 0012.'
+  }
+})
 
 const pickerName = (f: Airfoil | null) => f ? (f.display_name || f.name).toUpperCase() : '' // as SparAirfoilSelector shows it
 // The page default, or the default weights at another count: nothing to lose
@@ -168,14 +233,23 @@ function handleOrderUpdate(order: number) {
 }
 
 function takeSnapshot() {
-  const name = blendActive.value ? `${pickerName(blendA.value)} / ${pickerName(blendB.value)} ${blendPct.value}%` : undefined
-  snapshots.value = addSnapshot(snapshots.value, params.value, name) ?? snapshots.value
+  if (!current.value)
+    return
+  const name = (method.value === 'cst' && blendActive.value) ? `${pickerName(blendA.value)} / ${pickerName(blendB.value)} ${blendPct.value}%` : undefined
+  snapshots.value = addSnapshot(snapshots.value, current.value, name) ?? snapshots.value
 }
 function removeSnapshot(id: number) {
   snapshots.value = snapshots.value.filter(s => s.id !== id)
 }
 function loadSnapshot(s: DesignSnapshot) {
-  params.value = cloneParams(s.params)
+  if (isBezier(s.params)) {
+    bezierFit.value = cloneParams(s.params)
+    method.value = 'bezier'
+  }
+  else {
+    params.value = cloneParams(s.params)
+    method.value = 'cst'
+  }
 }
 
 const CONFIRM = {
@@ -185,7 +259,8 @@ const CONFIRM = {
 } as const
 const confirmKind = computed(() => CONFIRM[pending.value?.action ?? 'delete'])
 function requestLoad(s: DesignSnapshot) {
-  if (isUnsaved(params.value, snapshots.value))
+  const replaced = isBezier(s.params) ? bezierFit.value : params.value // a null fit has nothing to lose
+  if (replaced && isUnsaved(replaced, snapshots.value))
     pending.value = { action: 'load', snapshot: s }
   else
     loadSnapshot(s)
@@ -200,14 +275,20 @@ function confirmPending() {
   pending.value = undefined
 }
 
-function coordinates(p: CSTParameters, n: number) {
-  return generateCSTCoordinates(p.upperWeights, p.lowerWeights, p.leWeight, p.teThickness, p.order, n)
+// Both surfaces LE -> TE, as the CST generator gives them
+function coordinates(d: Design, n: number) {
+  if (!isBezier(d))
+    return generateCSTCoordinates(d.upperWeights, d.lowerWeights, d.leWeight, d.teThickness, d.order, n)
+  const leToTe = (c: { x: number[]; y: number[] }) => c.x[0] > c.x[c.x.length - 1] ? { x: [...c.x].reverse(), y: [...c.y].reverse() } : c
+  const { upper, lower } = reparametrizeBezierPoints(d, n)
+  const [u, l] = [leToTe(upper), leToTe(lower)]
+  return { upperX: u.x, upperY: u.y, lowerX: l.x, lowerY: l.y }
 }
 
 // Everything drawn and analysed: the snapshots in order, then the design being edited
 const designs = computed(() => [
   ...snapshots.value.map(s => ({ key: `s${s.id}`, name: s.name, params: s.params, color: seriesColor(s.colorIndex + 1), visible: s.visible })),
-  { key: 'current', name: 'Current', params: params.value, color: chartColors.primary, visible: true },
+  ...(current.value ? [{ key: 'current', name: 'Current', params: current.value, color: chartColors.primary, visible: true }] : []),
 ])
 const shown = computed(() => designs.value.filter(d => d.visible))
 
@@ -228,9 +309,9 @@ const error = ref<string | null>(null)
 const mfoil = useMfoil()
 let cancelled = false
 
-const keyOf = (p: CSTParameters) => ranWith.value ? runKey(p, ranWith.value.solver, ranWith.value.conditions) : ''
+const keyOf = (p: Design) => ranWith.value ? runKey(p, ranWith.value.solver, ranWith.value.conditions) : ''
 
-async function runNeural(p: CSTParameters, c: Conditions): Promise<Polar> {
+async function runNeural(p: Design, c: Conditions): Promise<Polar> {
   const g = coordinates(p, 150)
   const res = await $fetch<Polar>(`${config.public.backendUrl}/api/analyze-transient`, {
     method: 'POST',
@@ -264,7 +345,7 @@ function refusal(s: Solver, c: Conditions) {
   return ''
 }
 
-function runMfoil(p: CSTParameters, c: Conditions): Promise<Polar> {
+function runMfoil(p: Design, c: Conditions): Promise<Polar> {
   const n = angleCount(c)
   const g = coordinates(p, 100)
   return new Promise((resolve, reject) => {
@@ -296,7 +377,7 @@ function runMfoil(p: CSTParameters, c: Conditions): Promise<Polar> {
 // Runs every shown design that has no result yet for this solver and these conditions
 async function handleAnalyze(conditions: Conditions) {
   // Refuse before ranWith changes, so the results on screen stay
-  error.value = refusal(solver.value, conditions) || null
+  error.value = shown.value.length ? (refusal(solver.value, conditions) || null) : 'Run a Bezier fit first, or show a snapshot.'
   if (error.value)
     return
   ranWith.value = { solver: solver.value, conditions }
@@ -361,22 +442,26 @@ function delta(row: (typeof stats.value)[number], key: (typeof STAT_COLUMNS)[num
 }
 
 const handleExportParameters = () => exportCSTParameters(params.value, 'CST_Airfoil')
-const handleExportSelig = () => exportCoordinates(coordinates(params.value, 400), 'CST_Airfoil', 'CST_Airfoil', 'cst', 'selig')
+function handleExportSelig() {
+  const name = method.value === 'cst' ? 'CST_Airfoil' : 'Bezier_Airfoil'
+  if (current.value)
+    exportCoordinates(coordinates(current.value, 400), name, name, 'cst', 'selig') // 'cst' only sets the file suffix
+}
 </script>
 
 <template>
   <div>
     <PageHeader
       title="Airfoil Designer"
-      subtitle="Change the CST weights of an airfoil and compare the polars of each design"
+      subtitle="Change the CST weights or Bezier control points of an airfoil and compare the polars of each design"
       eyebrow="Tools"
     >
       <template #actions>
-        <VButton color="light" size="sm" @click="handleExportParameters">
+        <VButton v-if="method === 'cst'" color="light" size="sm" @click="handleExportParameters">
           <Icon name="heroicons:arrow-down-tray-20-solid" class="h-4 w-4 shrink-0" aria-hidden="true" />
           Parameters (CSV)
         </VButton>
-        <VButton color="light" size="sm" @click="handleExportSelig">
+        <VButton color="light" size="sm" :disabled="!current" @click="handleExportSelig">
           <Icon name="heroicons:arrow-down-tray-20-solid" class="h-4 w-4 shrink-0" aria-hidden="true" />
           Selig (.dat)
         </VButton>
@@ -387,7 +472,31 @@ const handleExportSelig = () => exportCoordinates(coordinates(params.value, 400)
     <div class="grid grid-cols-1 gap-6 lg:grid-cols-3 lg:grid-rows-[auto_1fr]">
       <!-- Inputs -->
       <div class="min-w-0 space-y-6 lg:row-span-2">
+        <div class="space-y-2">
+          <span id="designer-method" class="text-sm font-medium text-gray-700">Design method</span>
+          <div class="grid w-full grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1" role="tablist" aria-labelledby="designer-method">
+            <button
+              v-for="m in METHODS"
+              :id="`designer-method-${m.key}`"
+              :key="m.key"
+              type="button"
+              role="tab"
+              :aria-selected="method === m.key"
+              :aria-controls="`designer-method-panel-${m.key}`"
+              class="justify-center"
+              :class="tabButtonClasses(method === m.key)"
+              @click="method = m.key"
+            >
+              {{ m.label }}
+            </button>
+          </div>
+        </div>
+
         <CSTParameterEditor
+          v-show="method === 'cst'"
+          id="designer-method-panel-cst"
+          role="tabpanel"
+          aria-labelledby="designer-method-cst"
           :parameters="params"
           :refit-on-order-change="!blendKeeps"
           @update:parameters="params = $event"
@@ -454,6 +563,21 @@ const handleExportSelig = () => exportCoordinates(coordinates(params.value, 400)
           </VPanel>
         </CSTParameterEditor>
 
+        <VPanel
+          v-show="method === 'bezier'"
+          id="designer-method-panel-bezier"
+          role="tabpanel"
+          aria-labelledby="designer-method-bezier"
+          title="Airfoil to fit"
+          description="Fit Bezier curves to a catalog airfoil, then edit the control points."
+        >
+          <div class="space-y-3">
+            <SparAirfoilSelector v-model="bezierSource" input-id="bezier-source-airfoil" label="Airfoil" :show-selection-summary="false" />
+            <VStateBlock v-if="isBezierLoading" variant="loading" title="Loading geometry" />
+            <VStateBlock v-else-if="bezierError" variant="error" title="Could not load the airfoil" :description="bezierError" />
+          </div>
+        </VPanel>
+
         <NACAAnalysisPanel
           :is-loading="isRunning"
           :initial-conditions="lastConditions"
@@ -500,7 +624,26 @@ const handleExportSelig = () => exportCoordinates(coordinates(params.value, 400)
       </VPanel>
 
       <div class="min-w-0 space-y-6 lg:col-span-2">
-        <VPanel title="Design snapshots" description="A snapshot freezes the current weights so you can compare later changes against it. Saved in this browser only.">
+        <!-- hidden, not v-show: space-y skips [hidden], so no gap above the snapshots in CST mode -->
+        <VPanel :hidden="method !== 'bezier'" :title="bezierGeometry?.name || 'Bezier fit'">
+          <BezierFitTab
+            v-if="bezierGeometry"
+            v-model:fit="bezierFit"
+            :upper-x="bezierGeometry.upperX"
+            :upper-y="bezierGeometry.upperY"
+            :lower-x="bezierGeometry.lowerX"
+            :lower-y="bezierGeometry.lowerY"
+            :airfoil-name="bezierGeometry.name"
+          />
+          <VStateBlock
+            v-else
+            icon="heroicons:chart-bar"
+            title="Pick an airfoil to fit"
+            description="Choose a catalog airfoil under Airfoil to fit, run the Bezier fit, then edit the control points."
+          />
+        </VPanel>
+
+        <VPanel title="Design snapshots" description="A snapshot freezes the current design, CST weights or Bezier fit, so you can compare later changes against it. Saved in this browser only.">
           <ul v-if="snapshots.length" class="mb-4 divide-y divide-gray-200">
             <li v-for="s in snapshots" :key="s.id" class="flex items-center gap-2 py-2">
               <span class="h-3 w-3 shrink-0 rounded-full" :style="{ backgroundColor: seriesColor(s.colorIndex + 1) }" aria-hidden="true" />
@@ -515,7 +658,7 @@ const handleExportSelig = () => exportCoordinates(coordinates(params.value, 400)
                 <Icon :name="s.visible ? 'heroicons:eye' : 'heroicons:eye-slash'" class="h-4 w-4" aria-hidden="true" />
                 <span class="sr-only sm:not-sr-only">{{ s.visible ? 'Shown' : 'Hidden' }}</span>
               </VButton>
-              <VButton type="button" color="light" size="sm" title="Copy this snapshot's weights into the editor" @click="requestLoad(s)">
+              <VButton type="button" color="light" size="sm" title="Copy this snapshot into the editor" @click="requestLoad(s)">
                 <Icon name="heroicons:arrow-uturn-left" class="h-4 w-4" aria-hidden="true" />
                 <span class="sr-only sm:not-sr-only">Load</span>
               </VButton>
@@ -530,7 +673,7 @@ const handleExportSelig = () => exportCoordinates(coordinates(params.value, 400)
             </li>
           </ul>
           <div class="flex flex-wrap items-center gap-3">
-            <VButton type="button" color="primary" size="sm" :disabled="snapshots.length >= MAX_SNAPSHOTS" @click="takeSnapshot">
+            <VButton type="button" color="primary" size="sm" :disabled="!current || snapshots.length >= MAX_SNAPSHOTS" @click="takeSnapshot">
               <Icon name="heroicons:camera" class="h-4 w-4" aria-hidden="true" />
               Take snapshot
             </VButton>
@@ -602,7 +745,7 @@ const handleExportSelig = () => exportCoordinates(coordinates(params.value, 400)
             v-else-if="!isRunning && !error && !stale"
             icon="heroicons:chart-bar"
             title="No analysis yet"
-            description="Take a snapshot, change the weights, then run an analysis to compare the polars."
+            description="Take a snapshot, change the weights or control points, then run an analysis to compare the polars."
           />
         </VPanel>
       </div>
@@ -633,8 +776,9 @@ const handleExportSelig = () => exportCoordinates(coordinates(params.value, 400)
       <div class="max-w-3xl space-y-3 text-sm leading-relaxed text-gray-700">
         <p>
           The Airfoil Designer shows how a change in shape changes the flow results. Fit CST (Class Shape Transformation)
-          weights to an airfoil from the catalog, take a snapshot, then move a weight and run the analysis again. The
-          geometry, the lift, drag and moment polars, and a summary table are drawn for every design together.
+          weights to an airfoil from the catalog, or fit Bezier curves to it, take a snapshot, then move a weight or a
+          control point and run the analysis again. The geometry, the lift, drag and moment polars, and a summary table
+          are drawn for every design together.
         </p>
         <p>
           Two solvers are available: NeuralFoil, a neural-network model, and mfoil, a viscous panel method that runs in

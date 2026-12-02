@@ -1,17 +1,21 @@
 /**
- * Airfoil Designer: design snapshots of CST parameters and the polars compared between them.
+ * Airfoil Designer: design snapshots (CST parameters or a Bezier fit) and the polars compared between them.
  */
 import type { CSTParameters } from '../composables/useCSTParameters.ts'
+import type { BezierFitResponse } from '../composables/useBezierFit.ts'
 import { summarizePolar } from '../composables/useMfoil.ts'
 import { lowestFreeIndex } from '../composables/useMfoilRuns.ts'
 import type { MfoilPoint } from './mfoil/index.ts'
 
 export const MAX_SNAPSHOTS = 6
 
+export type Design = CSTParameters | BezierFitResponse
+export const isBezier = (d: Design): d is BezierFitResponse => 'upper_control_points' in d
+
 export interface DesignSnapshot {
   id: number
   name: string
-  params: CSTParameters
+  params: Design
   colorIndex: number
   visible: boolean
 }
@@ -38,15 +42,15 @@ export interface Conditions {
 export const angleCount = (c: Conditions) => Math.floor((c.alphaEnd - c.alphaStart) / c.alphaStep + 1e-9) + 1
 
 /** True when loading another design would lose the current one: it matches no snapshot */
-export function isUnsaved(params: CSTParameters, snapshots: DesignSnapshot[]) {
+export function isUnsaved(params: Design, snapshots: DesignSnapshot[]) {
   return !snapshots.some(s => JSON.stringify(s.params) === JSON.stringify(params))
 }
 
 /** A result belongs to one exact shape, solver and set of flow conditions */
-export const runKey = (params: CSTParameters, solver: string, conditions: unknown) => JSON.stringify([params, solver, conditions])
+export const runKey = (params: Design, solver: string, conditions: unknown) => JSON.stringify([params, solver, conditions])
 
 /** Deep copy. JSON, because structuredClone throws on Vue's reactive proxies. */
-export const cloneParams = (params: CSTParameters): CSTParameters => JSON.parse(JSON.stringify(params))
+export const cloneParams = <T extends Design>(params: T): T => JSON.parse(JSON.stringify(params))
 
 /** (1 - t) * a + t * b of every weight and edge term; order from a. Both must have the same weight count. */
 export function blendCST(a: CSTParameters, b: CSTParameters, t: number): CSTParameters {
@@ -61,7 +65,7 @@ export function blendCST(a: CSTParameters, b: CSTParameters, t: number): CSTPara
 }
 
 /** The list with a frozen copy of params added, or null when the list is full. Named "Snapshot N" unless a name is given. */
-export function addSnapshot(list: DesignSnapshot[], params: CSTParameters, name?: string): DesignSnapshot[] | null {
+export function addSnapshot(list: DesignSnapshot[], params: Design, name?: string): DesignSnapshot[] | null {
   if (list.length >= MAX_SNAPSHOTS)
     return null
   const id = Math.max(0, ...list.map(s => s.id)) + 1
@@ -84,23 +88,44 @@ export function isCSTParameters(p: any): p is CSTParameters {
     && Number.isFinite(p.leWeight) && Number.isFinite(p.teThickness)
 }
 
+const isPoints = (p: any) => !!p && Array.isArray(p.x) && p.x.length >= 2 && finiteList(p.x, p.x.length) && finiteList(p.y, p.x.length)
+
+export function isBezierFit(f: any): f is BezierFitResponse {
+  return !!f && isPoints(f.upper_control_points) && isPoints(f.lower_control_points)
+    && Array.isArray(f.upper_curve?.x) && Array.isArray(f.upper_curve?.y) && Array.isArray(f.lower_curve?.x) && Array.isArray(f.lower_curve?.y)
+    && Number.isFinite(f.order) && Number.isFinite(f.upper_max_error_pct) && Number.isFinite(f.lower_max_error_pct)
+}
+
 function isConditions(c: any): c is Conditions {
   return !!c && ['reynolds', 'mach', 'alphaStart', 'alphaEnd', 'alphaStep', 'nCrit'].every(k => Number.isFinite(c[k]))
 }
 
-/** Saved browser state, or null when it is missing or not in the expected shape. Malformed conditions are dropped. */
-export function parseSavedDesign(raw: string | null): { params: CSTParameters; snapshots: DesignSnapshot[]; conditions?: Conditions } | null {
+/**
+ * Saved browser state, or null when it is missing or not in the expected shape.
+ * Malformed snapshots, conditions and Bezier fit are dropped.
+ */
+export function parseSavedDesign(raw: string | null): {
+  params: CSTParameters
+  snapshots: DesignSnapshot[]
+  conditions?: Conditions
+  bezier?: BezierFitResponse
+  method?: 'cst' | 'bezier'
+} | null {
   try {
     const saved = JSON.parse(raw ?? 'null')
     if (!isCSTParameters(saved?.params) || !Array.isArray(saved.snapshots))
       return null
     const snapshots = (saved.snapshots as any[]).filter(s =>
       Number.isInteger(s?.id) && typeof s.name === 'string' && Number.isInteger(s.colorIndex)
-      && typeof s.visible === 'boolean' && isCSTParameters(s.params),
+      && typeof s.visible === 'boolean' && (isCSTParameters(s.params) || isBezierFit(s.params)),
     ).slice(0, MAX_SNAPSHOTS)
-    return isConditions(saved.conditions)
-      ? { params: saved.params, snapshots, conditions: saved.conditions }
-      : { params: saved.params, snapshots }
+    return {
+      params: saved.params,
+      snapshots,
+      ...(isConditions(saved.conditions) && { conditions: saved.conditions }),
+      ...(isBezierFit(saved.bezier) && { bezier: saved.bezier }),
+      ...((saved.method === 'cst' || saved.method === 'bezier') && { method: saved.method }),
+    }
   }
   catch {
     return null

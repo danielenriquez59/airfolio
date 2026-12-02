@@ -10,7 +10,7 @@ test('addSnapshot: freezes a copy, reuses a freed colour, stops at the limit', (
   const live = structuredClone(params)
   let list = addSnapshot([], live)!
   live.upperWeights[0] = 9 // later edits must not reach the snapshot
-  assert.equal(list[0].params.upperWeights[0], 0.2)
+  assert.equal((list[0].params as typeof params).upperWeights[0], 0.2)
   assert.deepEqual([list[0].id, list[0].name, list[0].colorIndex], [1, 'Snapshot 1', 0])
 
   list = addSnapshot(addSnapshot(list, params)!, params)!
@@ -74,6 +74,28 @@ test('parseSavedDesign: flow conditions kept when valid, dropped when not', () =
   assert.deepEqual(parseSavedDesign(JSON.stringify({ params, snapshots: [], conditions })), { params, snapshots: [], conditions })
   assert.deepEqual(parseSavedDesign(JSON.stringify({ params, snapshots: [] })), { params, snapshots: [] })
   assert.deepEqual(parseSavedDesign(JSON.stringify({ params, snapshots: [], conditions: { ...conditions, mach: '' } })), { params, snapshots: [] })
+})
+
+const bezier = {
+  upper_control_points: { x: [1, 0.5, 0], y: [0, 0.1, 0] },
+  lower_control_points: { x: [0, 0.5, 1], y: [0, -0.05, 0] },
+  upper_curve: { x: [1, 0], y: [0, 0] },
+  lower_curve: { x: [0, 1], y: [0, 0] },
+  order: 2,
+  upper_max_error_pct: 0.01,
+  lower_max_error_pct: 0.02,
+}
+
+test('parseSavedDesign: Bezier snapshots kept, malformed ones dropped', () => {
+  const snapshots = addSnapshot(addSnapshot([], params)!, bezier)!
+  const bad = { ...bezier, upper_control_points: { x: [1, 0], y: [0] } }
+  const mixed = [...snapshots, { id: 3, name: 'bad', colorIndex: 2, visible: true, params: bad }]
+  assert.deepEqual(parseSavedDesign(JSON.stringify({ params, snapshots: mixed }))!.snapshots, snapshots)
+})
+
+test('parseSavedDesign: saved Bezier fit and method round trip, bad ones dropped', () => {
+  assert.deepEqual(parseSavedDesign(JSON.stringify({ params, snapshots: [], bezier, method: 'bezier' })), { params, snapshots: [], bezier, method: 'bezier' })
+  assert.deepEqual(parseSavedDesign(JSON.stringify({ params, snapshots: [], bezier: { ...bezier, order: 'x' }, method: 'spline' })), { params, snapshots: [] })
 })
 
 test('blendCST: t=0 is a, t=1 is b, t=0.5 the midpoint', () => {
