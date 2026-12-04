@@ -207,9 +207,6 @@ async function handleBack() {
       </div>
 
       <template #actions>
-        <p class="w-full text-sm font-medium text-error-600">
-          You will not be able to delete this airfoil once uploaded.
-        </p>
         <VButton type="button" color="light" :disabled="isConfirming" @click="handleBack">
           <Icon name="heroicons:arrow-left-20-solid" class="h-4 w-4" aria-hidden="true" />
           Back to edit
