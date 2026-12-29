@@ -218,6 +218,7 @@ function setBlendPct(e: Event) {
   el.value = String(blendPct.value) // shows the clamped value, or the old one for empty input
 }
 
+const cstEditor = ref<{ changeOrder: (order: number) => void }>() // the weight count changes through it, so it can refit
 function handleOrderUpdate(order: number) {
   const keep = blendKeeps.value
   params.value = { ...params.value, order, ...defaultCSTWeights(order) }
@@ -397,10 +398,11 @@ function exportParameters(s: DesignSnapshot) {
       eyebrow="Tools"
     />
 
-    <!-- Small screens: Geometry first, so the shape stays in view above the sliders. Large: inputs left, results right. -->
-    <div class="grid grid-cols-1 gap-6 lg:grid-cols-3 lg:grid-rows-[auto_1fr]">
+    <!-- Small screens: method inputs, editor card, Snapshot Geometry, analysis panel, snapshots, results.
+         Large: method inputs and analysis panel left, the rest right; the 1fr row takes up the height difference. -->
+    <div class="grid grid-cols-1 gap-6 lg:grid-cols-3 lg:grid-rows-[auto_1fr_auto]">
       <!-- Inputs -->
-      <div class="min-w-0 space-y-6 lg:row-span-2">
+      <div class="min-w-0 space-y-6 lg:col-start-1 lg:row-start-1">
         <div class="space-y-2">
           <span id="designer-method" class="text-sm font-medium text-gray-700">Design method</span>
           <div class="grid w-full grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1" role="tablist" aria-labelledby="designer-method">
@@ -424,9 +426,11 @@ function exportParameters(s: DesignSnapshot) {
         <CSTParameterEditor
           v-show="method === 'cst'"
           id="designer-method-panel-cst"
+          ref="cstEditor"
           role="tabpanel"
           aria-labelledby="designer-method-cst"
           :parameters="params"
+          hide-parameters
           :refit-on-order-change="!blendKeeps"
           @update:parameters="params = $event"
           @update-order="handleOrderUpdate"
@@ -524,46 +528,11 @@ function exportParameters(s: DesignSnapshot) {
             <VStateBlock v-else-if="bezierError" variant="error" title="Could not load the airfoil" :description="bezierError" />
           </div>
         </VPanel>
-
-        <NACAAnalysisPanel
-          :is-loading="isRunning"
-          :initial-conditions="lastConditions"
-          description="Runs every shown design under the same flow conditions."
-          @analyze="handleAnalyze"
-        >
-          <NacaSolverSelect v-model="solver" :disabled="isRunning" />
-        </NACAAnalysisPanel>
       </div>
 
-      <!-- Results -->
-      <VPanel title="Geometry" class="order-first min-w-0 lg:order-none lg:col-span-2">
-        <template #actions>
-          <label class="flex cursor-pointer items-center gap-2 text-sm font-medium text-gray-700">
-            <input v-model="stretch" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500">
-            Stretch thickness
-          </label>
-        </template>
-        <!-- wrapper divs: swapping the two components directly as the saved state loads breaks the DOM patch -->
-        <div v-if="geometries.length">
-          <AirfoilGeometry
-            :geometries="geometries"
-            :show-legend="false"
-            :aspect-ratio="4"
-            :equal-scale="!stretch"
-            :zoomable="true"
-          />
-        </div>
-        <div v-else>
-          <VStateBlock
-            icon="heroicons:chart-bar"
-            title="No design to show"
-            :description="snapshots.length ? 'Pick an airfoil and run the Bezier fit, or show a snapshot.' : 'Pick an airfoil and run the Bezier fit to start a design.'"
-          />
-        </div>
-      </VPanel>
-
-      <div class="min-w-0 space-y-6 lg:col-span-2">
-        <!-- hidden, not v-show: space-y skips [hidden], so no gap above the snapshots in CST mode -->
+      <!-- Editor card of the method, and the shape right under it -->
+      <div class="min-w-0 space-y-6 lg:col-span-2 lg:col-start-2 lg:row-span-2 lg:row-start-1">
+        <!-- hidden, not v-show: space-y skips [hidden], so the hidden card leaves no gap -->
         <VPanel :hidden="method !== 'bezier'" :title="bezierGeometry?.name || 'Bezier fit'">
           <BezierFitTab
             v-if="bezierGeometry"
@@ -582,6 +551,54 @@ function exportParameters(s: DesignSnapshot) {
           />
         </VPanel>
 
+        <CSTParameterCard
+          :hidden="method !== 'cst'"
+          two-columns
+          :parameters="params"
+          @update:parameters="params = $event"
+          @update-order="cstEditor?.changeOrder($event)"
+        />
+
+        <VPanel title="Snapshot Geometry">
+          <template #actions>
+            <label class="flex cursor-pointer items-center gap-2 text-sm font-medium text-gray-700">
+              <input v-model="stretch" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500">
+              Stretch thickness
+            </label>
+          </template>
+          <!-- wrapper divs: swapping the two components directly as the saved state loads breaks the DOM patch -->
+          <div v-if="geometries.length">
+            <AirfoilGeometry
+              :geometries="geometries"
+              :show-legend="false"
+              :aspect-ratio="4"
+              :equal-scale="!stretch"
+              :zoomable="true"
+            />
+          </div>
+          <div v-else>
+            <VStateBlock
+              icon="heroicons:chart-bar"
+              title="No design to show"
+              :description="snapshots.length ? 'Pick an airfoil and run the Bezier fit, or show a snapshot.' : 'Pick an airfoil and run the Bezier fit to start a design.'"
+            />
+          </div>
+        </VPanel>
+      </div>
+
+      <div class="min-w-0 lg:col-start-1 lg:row-span-2 lg:row-start-2">
+        <NACAAnalysisPanel
+          :is-loading="isRunning"
+          :initial-conditions="lastConditions"
+          description="Runs every shown design under the same flow conditions."
+          @analyze="handleAnalyze"
+        >
+          <NacaSolverSelect v-model="solver" :disabled="isRunning" />
+        </NACAAnalysisPanel>
+      </div>
+
+      <!-- Results -->
+      <div class="min-w-0 space-y-6 lg:col-span-2 lg:col-start-2 lg:row-start-3">
         <VPanel title="Design snapshots" description="A snapshot freezes the current design, CST weights or Bezier fit, so you can compare later changes against it. Saved in this browser only.">
           <ul v-if="snapshots.length" class="mb-4 divide-y divide-gray-200">
             <li v-for="s in snapshots" :key="s.id" class="flex items-center gap-2 py-2">
