@@ -9,8 +9,9 @@ defineProps<Props>()
 </script>
 
 <template>
-  <div class="mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-    <div class="min-w-0">
+  <!-- sm:flex-wrap + the title's min width: many actions drop below the title, not squeeze it -->
+  <div class="mb-6 flex flex-col gap-4 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
+    <div class="min-w-0 sm:min-w-[20rem] sm:flex-1">
       <div v-if="eyebrow || $slots.eyebrow" class="mb-1 text-xs font-medium uppercase tracking-wide text-gray-500">
         <slot name="eyebrow">
           {{ eyebrow }}
@@ -25,7 +26,7 @@ defineProps<Props>()
         </slot>
       </p>
     </div>
-    <div v-if="$slots.actions" class="flex flex-wrap items-center gap-2 sm:shrink-0 sm:justify-end">
+    <div v-if="$slots.actions" class="flex max-w-full flex-wrap items-center gap-2 sm:shrink-0 sm:justify-end">
       <slot name="actions" />
     </div>
   </div>

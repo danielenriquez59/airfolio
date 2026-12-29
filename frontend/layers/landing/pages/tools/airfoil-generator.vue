@@ -4,6 +4,8 @@ import { surfacesCross } from '~/composables/useNACAGenerator'
 import { exportCoordinates, exportNACAParameters, pointsToClipboardText } from '~/composables/useNACAExport'
 import { exportCSTParameters } from '~/composables/useCSTExport'
 import { AIRFOIL_FAMILIES, type Family, type FamilyParams, FAMILY_KEYS, defaultCSTWeights, familyDef } from '~/utils/airfoilFamilies'
+import { solverCaption, solverRefusal, usePolarSolver } from '~/composables/usePolarSolver'
+import type { Conditions, Polar } from '~/utils/airfoilDesigner'
 import AirfoilPolarPlots from '~/components/analysis/AirfoilPolarPlots.vue'
 
 definePageMeta({
@@ -20,7 +22,6 @@ useSeoMeta({
   twitterCard: 'summary_large_image',
 })
 
-const config = useRuntimeConfig()
 const route = useRoute()
 const router = useRouter()
 
@@ -32,12 +33,13 @@ const handleOrderUpdate = (order: number) => {
 }
 const family = computed(() => familyDef(seriesType.value))
 // 6-series and Riblett have fixed points
-const coordinates = (analysis: boolean) =>
-  family.value.generate(params[seriesType.value], analysis ? 150 : seriesType.value === 'cst' ? 400 : 100)
+const coordinates = (n: number) => family.value.generate(params[seriesType.value], n)
 const nacaCoordinates = ref<NACACoordinates | null>(null)
-const analysisResults = ref<any>(null)
+const analysisResults = ref<{ polar: Polar; caption: string } | null>(null)
 const isLoadingAnalysis = ref(false)
 const error = ref<string | null>(null)
+const { solver, mfoil, runPolar } = usePolarSolver()
+let cancelled = false
 
 // Plot controls
 const plotsRef = ref<{ resetZoom: () => void; toggleTooltips: () => void; tooltipsEnabled: boolean } | null>(null)
@@ -65,6 +67,7 @@ watch(seriesType, (s) => {
 watch(
   () => [seriesType.value, params],
   () => {
+    stopRun()
     regenerateCoordinates()
     analysisResults.value = null // the old polar belongs to the previous shape
   },
@@ -72,7 +75,7 @@ watch(
 )
 
 const regenerateCoordinates = () => {
-  nacaCoordinates.value = coordinates(false)
+  nacaCoordinates.value = coordinates(seriesType.value === 'cst' ? 400 : 100)
 }
 
 const handleExportParameters = () => {
@@ -103,51 +106,35 @@ const handleCopyPoints = async () => {
 }
 
 // Handle analysis
-const handleAnalyze = async (conditions: {
-  reynolds: number
-  mach: number
-  alphaStart: number
-  alphaEnd: number
-  alphaStep: number
-  nCrit: number
-}) => {
-  if (!nacaCoordinates.value) {
-    error.value = 'No coordinates available for analysis'
+const handleAnalyze = async (conditions: Conditions) => {
+  // Refuse before the old polar is cleared, so the results on screen stay
+  error.value = solverRefusal(solver.value, conditions) || null
+  if (error.value)
     return
-  }
 
+  analysisResults.value = null
   isLoadingAnalysis.value = true
-  error.value = null
-
+  cancelled = false
+  const caption = solverCaption(solver.value, conditions)
   try {
-    const analysisCoords = coordinates(true) // denser: 150 points
-
-    // Call backend endpoint
-    const response = await $fetch(`${config.public.backendUrl}/api/analyze-transient`, {
-      method: 'POST',
-      body: {
-        upper_x: analysisCoords.upperX,
-        upper_y: analysisCoords.upperY,
-        lower_x: analysisCoords.lowerX,
-        lower_y: analysisCoords.lowerY,
-        reynolds: conditions.reynolds * 1000, // Convert thousands to actual value
-        mach: conditions.mach,
-        alpha_start: conditions.alphaStart,
-        alpha_end: conditions.alphaEnd,
-        alpha_step: conditions.alphaStep,
-        n_crit: conditions.nCrit,
-        airfoil_name: currentNacaName.value,
-      },
-    })
-
-    analysisResults.value = response
-  } catch (err: any) {
-    error.value = err.data?.detail || err.message || 'Analysis failed'
-    console.error('Error running analysis:', err)
-  } finally {
+    const polar = await runPolar(coordinates, currentNacaName.value, conditions)
+    if (!cancelled)
+      analysisResults.value = { polar, caption }
+  }
+  catch (err: any) {
+    if (!cancelled)
+      error.value = err?.data?.detail || err?.message || 'Analysis failed'
+  }
+  finally {
     isLoadingAnalysis.value = false
   }
 }
+
+function stopRun() {
+  cancelled = true
+  mfoil.stop()
+}
+onBeforeUnmount(stopRun)
 
 // Prepare geometries for visualization
 const geometries = computed(() => {
@@ -175,57 +162,16 @@ const geometries = computed(() => {
 })
 
 // Prepare analysis data for plots
-const performanceData = computed(() => {
-  if (!analysisResults.value) return []
-
-  // Ensure all required fields exist and are arrays
-  if (
-    !Array.isArray(analysisResults.value.alpha) ||
-    !Array.isArray(analysisResults.value.CL) ||
-    !Array.isArray(analysisResults.value.CD) ||
-    !Array.isArray(analysisResults.value.CM)
-  ) {
-    return []
-  }
-
-  return [
-    {
-      name: currentNacaName.value,
-      alpha: analysisResults.value.alpha,
-      CL: analysisResults.value.CL,
-      CD: analysisResults.value.CD,
-      CM: analysisResults.value.CM,
-    },
-  ]
-})
+const performanceData = computed(() => analysisResults.value ? [{ name: currentNacaName.value, ...analysisResults.value.polar }] : [])
 </script>
 
 <template>
   <div>
     <PageHeader
-      title="Airfoil Generator"
+      title="Airfoil Programmatic Generator"
       subtitle="Generate and analyze NACA 4-digit, 5-digit, 16-series, 6-series, Riblett GA, CST and PARSEC airfoils"
       eyebrow="Tools"
-    >
-      <template #actions>
-        <VButton color="light" size="sm" :disabled="!nacaCoordinates" @click="handleExportParameters">
-          <Icon name="heroicons:arrow-down-tray-20-solid" class="h-4 w-4 shrink-0" aria-hidden="true" />
-          Parameters (CSV)
-        </VButton>
-        <VButton color="light" size="sm" :disabled="!nacaCoordinates" @click="handleExportCoordinates('selig')">
-          <Icon name="heroicons:arrow-down-tray-20-solid" class="h-4 w-4 shrink-0" aria-hidden="true" />
-          Selig (.dat)
-        </VButton>
-        <VButton color="light" size="sm" :disabled="!nacaCoordinates" @click="handleExportCoordinates('lednicer')">
-          <Icon name="heroicons:arrow-down-tray-20-solid" class="h-4 w-4 shrink-0" aria-hidden="true" />
-          Lednicer (.dat)
-        </VButton>
-        <VButton color="light" size="sm" :disabled="!nacaCoordinates" @click="handleCopyPoints">
-          <Icon :name="copyState === 'copied' ? 'heroicons:check' : 'heroicons:clipboard-document'" class="h-4 w-4 shrink-0" aria-hidden="true" />
-          {{ copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy points' }}
-        </VButton>
-      </template>
-    </PageHeader>
+    />
 
     <div class="grid grid-cols-1 gap-6 lg:grid-cols-3">
       <!-- Inputs -->
@@ -247,7 +193,9 @@ const performanceData = computed(() => {
           @update-order="handleOrderUpdate"
         />
 
-        <NACAAnalysisPanel :is-loading="isLoadingAnalysis" @analyze="handleAnalyze" />
+        <NACAAnalysisPanel :is-loading="isLoadingAnalysis" @analyze="handleAnalyze">
+          <NacaSolverSelect v-model="solver" :disabled="isLoadingAnalysis" />
+        </NACAAnalysisPanel>
       </div>
 
       <!-- Results -->
@@ -265,20 +213,51 @@ const performanceData = computed(() => {
           <p v-if="crossing" class="mt-2 text-xs text-warning-700" role="status">
             The upper and lower surfaces cross; adjust the crest or trailing-edge parameters.
           </p>
+          <div class="mt-4 flex flex-wrap items-center gap-2">
+            <VButton color="light" size="sm" :disabled="!nacaCoordinates" @click="handleExportParameters">
+              <Icon name="heroicons:arrow-down-tray-20-solid" class="h-4 w-4 shrink-0" aria-hidden="true" />
+              Parameters (CSV)
+            </VButton>
+            <VButton color="light" size="sm" :disabled="!nacaCoordinates" @click="handleExportCoordinates('selig')">
+              <Icon name="heroicons:arrow-down-tray-20-solid" class="h-4 w-4 shrink-0" aria-hidden="true" />
+              Selig (.dat)
+            </VButton>
+            <VButton color="light" size="sm" :disabled="!nacaCoordinates" @click="handleExportCoordinates('lednicer')">
+              <Icon name="heroicons:arrow-down-tray-20-solid" class="h-4 w-4 shrink-0" aria-hidden="true" />
+              Lednicer (.dat)
+            </VButton>
+            <VButton color="light" size="sm" :disabled="!nacaCoordinates" @click="handleCopyPoints">
+              <Icon :name="copyState === 'copied' ? 'heroicons:check' : 'heroicons:clipboard-document'" class="h-4 w-4 shrink-0" aria-hidden="true" />
+              {{ copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy points' }}
+            </VButton>
+          </div>
         </VPanel>
 
         <VPanel title="Analysis results">
-          <VStateBlock v-if="isLoadingAnalysis" variant="loading" title="Running analysis" description="Analysis may take a few moments." />
-          <VStateBlock v-else-if="error" variant="error" title="Analysis failed" :description="error" />
-          <AirfoilPolarPlots
-            v-else-if="analysisResults && performanceData.length > 0"
-            ref="plotsRef"
-            :performance-data="performanceData"
-            :show-controls="true"
-            @tooltips-toggled="handleTooltipsToggled"
-          />
+          <div v-if="isLoadingAnalysis" class="flex items-center justify-between gap-3 text-sm text-gray-700" role="status">
+            <span>
+              Running {{ currentNacaName }}<template v-if="solver === 'mfoil' && mfoil.progress.value.total">
+                · angle <span class="num">{{ mfoil.progress.value.done }}</span> of <span class="num">{{ mfoil.progress.value.total }}</span>
+              </template>…
+            </span>
+            <VButton type="button" color="light" size="sm" @click="stopRun">
+              Stop
+            </VButton>
+          </div>
+          <VStateBlock v-if="error" class="mb-4" variant="error" title="Analysis failed" :description="error" />
+          <template v-if="analysisResults">
+            <p class="mb-3 text-xs text-gray-500">
+              {{ analysisResults.caption }}
+            </p>
+            <AirfoilPolarPlots
+              ref="plotsRef"
+              :performance-data="performanceData"
+              :show-controls="true"
+              @tooltips-toggled="handleTooltipsToggled"
+            />
+          </template>
           <VStateBlock
-            v-else
+            v-else-if="!isLoadingAnalysis && !error"
             icon="heroicons:chart-bar"
             title="No analysis yet"
             description="Set the flow conditions and run an analysis to see lift, drag and moment polars."
@@ -295,7 +274,8 @@ const performanceData = computed(() => {
           <p>
             The NACA families are defined by formulas (4- and 5-digit) or by NACA's conformal-mapping tables (6-series).
             Set camber, camber position, design lift coefficient and thickness to generate any section in the family,
-            then plot it, run a NeuralFoil polar, or download Selig and Lednicer coordinate files.
+            then plot it, run a polar, or download Selig and Lednicer coordinate files. Two solvers are available:
+            NeuralFoil, a neural-network model, and NFoil, a viscous panel method that runs in your browser.
           </p>
         </section>
         <section>
@@ -324,7 +304,7 @@ const performanceData = computed(() => {
             CST describes each surface as a class function, which sets the round leading edge and sharp trailing edge,
             multiplied by a Bernstein-polynomial shape function. The shape is set by a handful of upper and lower weights,
             plus a leading-edge modification weight and a trailing-edge thickness, so any smooth airfoil can be built or
-            changed with few parameters. Fit the weights to an airfoil from the catalog, then plot it, run a NeuralFoil
+            changed with few parameters. Fit the weights to an airfoil from the catalog, then plot it, run a
             polar, or download the CST parameters as CSV and the coordinates as Selig and Lednicer .dat files.
           </p>
           <p class="mt-2">

@@ -4,10 +4,11 @@ import type { CSTParameters } from '~/composables/useCSTParameters'
 import { fitCSTToGeometry, generateCSTCoordinates } from '~/composables/useCSTParameters'
 import { exportCSTParameters } from '~/composables/useCSTExport'
 import { sanitizeFilename } from '~/composables/useAirfoilDownload'
+import { type Solver, solverCaption, solverRefusal, usePolarSolver } from '~/composables/usePolarSolver'
 import { type BezierFitResponse, exportBezierControlPoints, reparametrizeBezierPoints } from '~/composables/useBezierFit'
 import type { Database } from '~/types/database.types'
 import { AIRFOIL_FAMILIES, defaultCSTWeights } from '~/utils/airfoilFamilies'
-import { type Conditions, type Design, type DesignSnapshot, MAX_SNAPSHOTS, type Polar, addSnapshot, angleCount, blendCST, cloneParams, isBezier, isUnsaved, parseSavedDesign, polarStats, runKey } from '~/utils/airfoilDesigner'
+import { type Conditions, type Design, type DesignSnapshot, MAX_SNAPSHOTS, type Polar, addSnapshot, blendCST, cloneParams, isBezier, isUnsaved, parseSavedDesign, polarStats, runKey } from '~/utils/airfoilDesigner'
 import { buttonVariants, tabButtonClasses } from '~/layers/ui/utils/buttons'
 import AirfoilPolarPlots from '~/components/analysis/AirfoilPolarPlots.vue'
 import SparAirfoilSelector from '~/layers/landing/components/spar/SparAirfoilSelector.vue'
@@ -27,15 +28,8 @@ useSeoMeta({
   twitterCard: 'summary_large_image',
 })
 
-type Solver = 'neural' | 'mfoil'
-
 const STORAGE_KEY = 'airfolio-airfoil-designer'
-const MFOIL_MAX_ANGLES = 100 // same limit as the Numerical Analysis 2D page
-const NEURAL_MAX_ANGLES = 200 // TRANSIENT_MAX_ANGLES in backend/main.py
 const METHODS = [{ key: 'bezier', label: 'Bezier fit' }, { key: 'cst', label: 'CST' }] as const
-const SOLVERS: { key: Solver; label: string }[] = [{ key: 'neural', label: 'NeuralFoil' }, { key: 'mfoil', label: 'NFoil' }]
-
-const config = useRuntimeConfig()
 
 // The design being edited (CST weights or a Bezier fit), and the frozen snapshots it is compared with
 const method = ref<'cst' | 'bezier'>('bezier')
@@ -300,84 +294,20 @@ const geometries = computed(() => shown.value.map(d => ({
 })))
 
 // Analysis
-const solver = ref<Solver>('neural')
+const { solver, mfoil, runPolar } = usePolarSolver()
 const results = ref<Record<string, Polar>>({}) // by runKey; kept for this visit only
 const ranWith = ref<{ solver: Solver; conditions: Conditions }>()
 const isRunning = ref(false)
 const runningName = ref('')
 const error = ref<string | null>(null)
-const mfoil = useMfoil()
 let cancelled = false
 
 const keyOf = (p: Design) => ranWith.value ? runKey(p, ranWith.value.solver, ranWith.value.conditions) : ''
 
-async function runNeural(p: Design, c: Conditions): Promise<Polar> {
-  const g = coordinates(p, 150)
-  const res = await $fetch<Polar>(`${config.public.backendUrl}/api/analyze-transient`, {
-    method: 'POST',
-    body: {
-      upper_x: g.upperX,
-      upper_y: g.upperY,
-      lower_x: g.lowerX,
-      lower_y: g.lowerY,
-      reynolds: c.reynolds * 1000,
-      mach: c.mach,
-      alpha_start: c.alphaStart,
-      alpha_end: c.alphaEnd,
-      alpha_step: c.alphaStep,
-      n_crit: c.nCrit,
-      airfoil_name: 'Airfoil Designer',
-    },
-  })
-  if (![res?.alpha, res?.CL, res?.CD, res?.CM].every(Array.isArray))
-    throw new Error('The analysis returned no polar.')
-  return { alpha: res.alpha, CL: res.CL, CD: res.CD, CM: res.CM }
-}
-
-// Why a solver would refuse these conditions, or '' when it can run them
-function refusal(s: Solver, c: Conditions) {
-  const n = angleCount(c)
-  if (s === 'mfoil' && c.mach >= 0.7)
-    return 'NFoil needs a Mach number below 0.7.'
-  const max = s === 'mfoil' ? MFOIL_MAX_ANGLES : NEURAL_MAX_ANGLES
-  if (n > max)
-    return `That is ${n} angles; ${s === 'mfoil' ? 'NFoil' : 'NeuralFoil'} is limited to ${max}.`
-  return ''
-}
-
-function runMfoil(p: Design, c: Conditions): Promise<Polar> {
-  const n = angleCount(c)
-  const g = coordinates(p, 100)
-  return new Promise((resolve, reject) => {
-    mfoil.run({
-      upperX: [...g.upperX].reverse(), // mfoil takes the upper surface TE -> LE
-      upperY: [...g.upperY].reverse(),
-      lowerX: g.lowerX,
-      lowerY: g.lowerY,
-      reynolds: c.reynolds * 1000,
-      mach: c.mach,
-      ncrit: c.nCrit,
-      alphas: Array.from({ length: n }, (_, i) => Math.round((c.alphaStart + i * c.alphaStep) * 1e6) / 1e6),
-      npanel: 160,
-    })
-    const stop = watch(mfoil.status, (status) => {
-      if (status === 'running')
-        return
-      stop()
-      if (status !== 'done')
-        return reject(new Error(mfoil.error.value || 'Stopped'))
-      const pts = mfoil.points.value.filter(pt => pt.converged)
-      if (!pts.length)
-        return reject(new Error('NFoil did not converge at any angle for this shape.'))
-      resolve({ alpha: pts.map(pt => pt.alpha), CL: pts.map(pt => pt.cl), CD: pts.map(pt => pt.cd), CM: pts.map(pt => pt.cm) })
-    })
-  })
-}
-
 // Runs every shown design that has no result yet for this solver and these conditions
 async function handleAnalyze(conditions: Conditions) {
   // Refuse before ranWith changes, so the results on screen stay
-  error.value = shown.value.length ? (refusal(solver.value, conditions) || null) : 'Run a Bezier fit first, or show a snapshot.'
+  error.value = shown.value.length ? (solverRefusal(solver.value, conditions) || null) : 'Run a Bezier fit first, or show a snapshot.'
   if (error.value)
     return
   ranWith.value = { solver: solver.value, conditions }
@@ -392,7 +322,7 @@ async function handleAnalyze(conditions: Conditions) {
       if (results.value[key])
         continue
       runningName.value = d.name
-      const polar = await (solver.value === 'neural' ? runNeural(d.params, conditions) : runMfoil(d.params, conditions))
+      const polar = await runPolar(n => coordinates(d.params, n), 'Airfoil Designer', conditions)
       results.value = { ...results.value, [key]: polar }
     }
   }
@@ -418,11 +348,7 @@ const analysed = computed(() => shown.value.flatMap((d) => {
 const performanceData = computed(() => analysed.value.map(d => ({ name: d.name, color: d.color, ...d.polar })))
 // A shown design with no polar for the last run: edited, added or stopped since
 const stale = computed(() => !!ranWith.value && !isRunning.value && analysed.value.length < shown.value.length)
-const runCaption = computed(() => ranWith.value && [
-  SOLVERS.find(s => s.key === ranWith.value!.solver)!.label,
-  `Re ${(ranWith.value.conditions.reynolds * 1000).toLocaleString('en-US')}`,
-  `Mach ${ranWith.value.conditions.mach}`,
-].join(' · '))
+const runCaption = computed(() => ranWith.value && solverCaption(ranWith.value.solver, ranWith.value.conditions))
 const stretch = ref(false) // off: equal x and y scale, true shape
 
 // Differences are against the first analysed design (the oldest shown snapshot, else the current design)
@@ -605,22 +531,7 @@ function exportParameters(s: DesignSnapshot) {
           description="Runs every shown design under the same flow conditions."
           @analyze="handleAnalyze"
         >
-          <div class="mb-4 flex items-center justify-between gap-3">
-            <span id="designer-solver" class="text-sm font-medium text-gray-700">Solver</span>
-            <div class="inline-flex gap-1 rounded-lg bg-gray-100 p-1" role="group" aria-labelledby="designer-solver">
-              <button
-                v-for="s in SOLVERS"
-                :key="s.key"
-                type="button"
-                :class="tabButtonClasses(solver === s.key)"
-                :aria-pressed="solver === s.key"
-                :disabled="isRunning"
-                @click="solver = s.key"
-              >
-                {{ s.label }}
-              </button>
-            </div>
-          </div>
+          <NacaSolverSelect v-model="solver" :disabled="isRunning" />
         </NACAAnalysisPanel>
       </div>
 

@@ -20,7 +20,7 @@ interface Emits {
 
 const props = withDefaults(defineProps<Props>(), {
   isLoading: false,
-  description: 'NeuralFoil analysis of the generated section. Results are not cached.',
+  description: 'Analysis of the generated section. Results are not cached.',
 })
 
 const emit = defineEmits<Emits>()

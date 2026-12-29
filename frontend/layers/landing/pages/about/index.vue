@@ -120,6 +120,27 @@ useHead({
           </div>
 
           <div class="border-t border-gray-200 pt-4">
+            <h3 class="mb-1 font-semibold text-gray-900">NFoil and mfoil</h3>
+            <p>
+              The <NuxtLink to="/tools/numerical-analysis-2d" class="font-medium text-primary-600 underline hover:text-primary-700">Numerical Analysis 2D</NuxtLink>
+              tool and the Airfoil Designer run a TypeScript port of
+              <a
+                href="https://github.com/cayetanomarmur/NFoil"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="font-medium text-primary-600 underline hover:text-primary-700"
+              >NFoil</a> by Cayetano Martínez-Muriel, a fast viscous panel solver with thick-airfoil and
+              post-stall models. NFoil builds on
+              <a
+                href="https://websites.umich.edu/kfid/codes.html"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="font-medium text-primary-600 underline hover:text-primary-700"
+              >mfoil</a> by Krzysztof Fidkowski. Thank you both for sharing your work as open source.
+            </p>
+          </div>
+
+          <div class="border-t border-gray-200 pt-4">
             <h3 class="mb-1 font-semibold text-gray-900">Inspiration</h3>
             <p>
               Airfolio draws inspiration from excellent airfoil resources including
@@ -156,6 +177,17 @@ useHead({
           >
             Contact Support
           </VButton>
+        </div>
+      </VPanel>
+
+      <VPanel title="Support Airfolio" class="mt-6">
+        <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <p class="text-sm text-gray-600">
+            Airfolio is free to use. To help keep the servers running, please consider donating to the project.
+          </p>
+          <div class="flex-shrink-0">
+            <LandingKofiWidget />
+          </div>
         </div>
       </VPanel>
     </div>
