@@ -427,6 +427,20 @@ useHead({
         </template>
       </PageHeader>
 
+      <!-- Shown once, right after an upload (upload/confirmation.vue adds ?uploaded=1). ClientOnly: the page may be pre-rendered without the query. -->
+      <ClientOnly>
+        <VPanel v-if="route.query.uploaded === '1'" title="Airfoil uploaded">
+          <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <p class="text-sm text-gray-600">
+              Thanks for adding to the catalog! Airfolio is free to use. To help keep the servers running, please consider donating to the project.
+            </p>
+            <div class="flex-shrink-0">
+              <LandingKofiWidget />
+            </div>
+          </div>
+        </VPanel>
+      </ClientOnly>
+
       <div class="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <!-- Geometry plot / Bezier fit, with the parameters below (visible on both tabs) -->
         <div class="flex min-w-0 flex-col gap-3 lg:col-span-2">

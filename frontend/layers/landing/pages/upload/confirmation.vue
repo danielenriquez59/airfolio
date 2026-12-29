@@ -126,8 +126,8 @@ async function handleConfirm() {
       // Clear temporary data
       clearTemporaryData(hash)
 
-      // Redirect to airfoil detail page
-      await router.push(`/airfoils/${encodeURIComponent(response.slug)}`)
+      // Redirect to airfoil detail page; ?uploaded=1 shows its thank-you card
+      await router.push(`/airfoils/${encodeURIComponent(response.slug)}?uploaded=1`)
     }
     else {
       error.value = response.error || 'Failed to create airfoil. Please try again.'
