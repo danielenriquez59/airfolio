@@ -22,7 +22,7 @@ const sections = [
       'Account: your email address when you create an account. If you sign in with Google, we also receive your name and profile picture from Google. Passwords are stored in hashed form; we never see them.',
       'Uploads: airfoils you upload are added to the public catalog. We record which account uploaded each airfoil, but this is not shown publicly.',
       'Contact form: the email address and message you send us.',
-      'Usage: we use Google Analytics, which sets cookies and collects pages visited, browser and device type, and approximate location.',
+      'Usage: we use Google Analytics and Microsoft Clarity, which set cookies and collect pages visited, browser and device type, and approximate location. Clarity also records how you use the site, such as clicks, scrolling, and mouse movement, to produce heat maps and session replays. Text you type is masked.',
       'Analysis requests: the airfoil and flow conditions you analyze are sent to our server. Results are cached and are not linked to you.',
     ],
   },
@@ -42,15 +42,15 @@ const sections = [
   },
   {
     title: 'Services we rely on',
-    text: 'Your information is processed by the providers that run Airfolio: Supabase (database and sign-in), Netlify (hosting and the contact form), Render (analysis server), and Google (Analytics, Google sign-in, and fonts). We share it with no one else, unless the law requires it.',
+    text: 'Your information is processed by the providers that run Airfolio: Supabase (database and sign-in), Netlify (hosting and the contact form), Render (analysis server), Google (Analytics, Google sign-in, and fonts), and Microsoft (Clarity usage analytics). We share it with no one else, unless the law requires it.',
   },
   {
     title: 'Cookies and browser storage',
-    text: 'We store your sign-in session in your browser so you stay signed in. Google Analytics sets its own cookies. Some tools save your settings and notes in your browser only.',
+    text: 'We store your sign-in session in your browser so you stay signed in. Google Analytics and Microsoft Clarity set their own cookies. Some tools save your settings and notes in your browser only. Visitors in Europe are asked first, and these analytics tools load only if you accept.',
   },
   {
     title: 'Your choices',
-    text: 'You can delete your account and the information linked to it at any time from the Account page, or ask us to do it by email. Airfoils you uploaded may stay in the public catalog, with no link to you. You can block analytics cookies in your browser settings.',
+    text: 'You can delete your account and the information linked to it at any time from the Account page, or ask us to do it by email. Airfoils you uploaded may stay in the public catalog, with no link to you. You can block analytics cookies in your browser settings; clearing this site\'s data in your browser resets your cookie choice.',
   },
   {
     title: 'Children',
@@ -66,7 +66,7 @@ const sections = [
 <template>
   <div class="page-container py-8">
     <div class="max-w-3xl">
-      <PageHeader title="Privacy Policy" subtitle="Last updated November 16, 2026" />
+      <PageHeader title="Privacy Policy" subtitle="Last updated December 28, 2026" />
 
       <section v-for="section in sections" :key="section.title" class="mb-8">
         <h2 class="mb-2 text-base font-semibold text-gray-900">
