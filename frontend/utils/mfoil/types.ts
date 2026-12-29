@@ -1,13 +1,11 @@
-// State containers of the mfoil port, mirroring the Python classes in references/mfoil/mfoil.py
-// (same field names and defaults; plotting/verbosity-only fields dropped).
+// State containers of the nfoil port, mirroring the Python classes in references/nfoil/nfoil.py
+// (same field names and defaults; fields that the ported path does not use are dropped).
 //
-// Conventions used by every mfoil module:
-// - vectors are Float64Array; index lists and integer flags are Int32Array (0-based);
+// Conventions used by every module here:
+// - vectors are Float64Array; index lists are Int32Array (0-based);
 // - a Python 2-D array of shape [r, c] is a flat row-major Float64Array of length r*c, with
 //   [i, j] at i*c + j: foil.x [2, N] has x at j and z at N + j; glob.U [4, Nsys] has U[k*Nsys + j];
-// - one station state is a Float64Array(4) = [th, ds, sa, ue];
-// - Python functions returning (value, derivative, ...) return a tuple [value, derivative, ...]
-//   in the same order.
+// - one station state is [th, ds, sa, ue].
 
 import type { LU } from './linalg.ts'
 
@@ -15,7 +13,6 @@ export interface Geom {
   chord: number // chord length
   wakelen: number // wake extent length, in chords
   npoint: number // number of geometry representation points
-  name: string // airfoil name
   xpoint: Float64Array // point coordinates [2, npoint]
   xref: Float64Array // moment reference point
 }
@@ -31,56 +28,54 @@ export interface Oper {
   Vinf: number
   alpha: number // degrees
   rho: number
-  initbl: boolean
+  initbl: boolean // true to initialize the boundary layer, false to start from the current solution
   viscous: boolean
   Re: number
   Ma: number
 }
 
 export interface Isol {
-  AIC: Float64Array // aero influence coefficient matrix [N+1, N+1]
-  AIC_lu: LU | null // port addition: LU factors of AIC, reused by calc_ue_m
+  LU: LU | null // LU factors of the aero influence coefficient matrix [N+1, N+1]
+  nogap: boolean // sharp trailing edge
+  bis: Float64Array // sharp TE: point just inside the TE, and the bisector [4]
+  Bp: Float64Array // d(gamma)/d(airfoil source) [N, N-1]; depends on the geometry only
   gamref: Float64Array // 0,90-deg alpha vortex strengths [N, 2]
   gam: Float64Array // vortex strengths at the current alpha [N]
-  sstag: number
-  sstag_g: Float64Array // [2]
-  sstag_ue: Float64Array // [2]
-  Istag: Int32Array // [2] node indices before/after stagnation
+  sstag: number // s location of the stagnation point
+  sstag_ue: Float64Array // d(sstag)/d(adjacent ue) [2]
+  uref: Float64Array // the adjacent ue values that place it [2]
+  xstag: Float64Array // [2]
+  Istag: number // node just before the stagnation point
+  onnode: number // node on which the stagnation point lies, -1 if none
   sgnue: Float64Array // +/- 1 on upper/lower surface nodes [N]
-  xi: Float64Array // distance from stagnation at all points [Nsys]
-  xstag: Float64Array // [2] stagnation point coordinates (set by stagpoint_find)
-  uewi: Float64Array // inviscid edge velocity in wake [Nw] (Python [Nw, 1])
-  uewiref: Float64Array // 0,90-deg alpha inviscid ue in wake [Nw, 2]
+  xi: Float64Array // distance from the stagnation point at all points [Nsys]
+  uewiref: Float64Array // 0,90-deg alpha inviscid ue on the wake [Nw, 2]
+  alpha_wake: number // angle of attack (deg) for which the wake was built, NaN if none
 }
 
 export interface Vsol {
-  th: Float64Array
-  ds: Float64Array
-  Is: Int32Array[] // 3 index lists: lower, upper, wake
-  wgap: Float64Array // wake gap over wake points
-  ue_m: Float64Array // d(ue)/d(mass), dense [Nsys, Nsys]
-  sigma_m: Float64Array // d(source)/d(mass), dense [N+Nw-2, Nsys]
-  ue_sigma: Float64Array // d(ue)/d(source), dense [Nsys, N+Nw-2]
-  turb: Int32Array // 0 = laminar, 1 = turbulent, per node
-  xt: number
-  Xt: Float64Array // transition xi/x for lower and upper surfaces [2, 2]
+  Is: Int32Array[] // node indices of the lower, upper and wake surfaces
+  wgap: Float64Array // wake gap over wake points [Nw]
+  ue_mu: Float64Array // d(ue)/d(mass) for unsigned ue, mass [Nsys, Nsys]
+  sgn: Float64Array // sign of ue on all nodes [Nsys]
+  turb: Uint8Array // 0 = laminar, 1 = turbulent, per node
+  Xt: Float64Array // transition xi, x for the lower and upper surfaces [2, 2]
+  str: Float64Array // transition arclength s, lower/upper (NaN if laminar)
 }
 
 export interface Glob {
   Nsys: number
   U: Float64Array // [4, Nsys]
-  dU: Float64Array
+  dUda: Float64Array | null // sensitivity of the states to angle of attack [4, Nsys], per degree
+  dxda: Float64Array // sensitivity of the transition locations [2]
+  alpha: number // angle of attack of the stored solution
   conv: boolean
-  R: Float64Array // [3*Nsys]
-  // Jacobians: sparse in Python, dense row-major here; layout documented at the top of viscous.ts
-  R_U: Float64Array
-  R_x: Float64Array
-  R_V: Float64Array
+  hist: number[] // residual norms of the last viscous solve (all attempts)
 }
 
 export interface Post {
   cp: Float64Array
-  cpi: Float64Array
+  cpi: Float64Array // inviscid
   cl: number
   cm: number
   cdpi: number
@@ -89,21 +84,21 @@ export interface Post {
   cdp: number
   th: Float64Array
   ds: Float64Array
-  sa: Float64Array
-  ue: Float64Array
-  uei: Float64Array
+  ue: Float64Array // compressible edge velocity
   cf: Float64Array
-  Ret: Float64Array
   Hk: Float64Array
 }
 
 export interface Param {
-  rtol: number
-  niglob: number
+  rtol: number // residual tolerance for Newton
+  niglob: number // maximum number of global iterations
   ncrit: number
-  Cuq: number
-  Dlr: number
-  SlagK: number
+  Cuq: number // scales the uq term in the shear lag equation
+  Dlr: number // wall/wake dissipation length ratio
+  SlagK: number // shear lag constant
+  klag: 'const' | 'rfoil2025' // shear lag: SlagK, or dependent on Hk
+  lwgap: number // length of the dead-air region behind a blunt TE, in base heights
+  dragcorr: number | 'auto' // drag correction factor g (Ramanujam et al. 2016); 0 = none
   CtauC: number
   CtauE: number
   GA: number
@@ -119,10 +114,6 @@ export interface Param {
   gam: number
   KTb: number
   KTl: number
-  cps: number
-  simi: boolean
-  turb: boolean
-  wake: boolean
 }
 
 export interface Mfoil {
@@ -138,79 +129,24 @@ export interface Mfoil {
 }
 
 const empty = () => new Float64Array(0)
-
-export function newGeom(): Geom {
-  return { chord: 1, wakelen: 1, npoint: 1, name: 'noname', xpoint: empty(), xref: Float64Array.of(0.25, 0) }
-}
-
-export function newPanel(): Panel {
-  return { N: 0, x: empty(), s: empty(), t: empty() }
-}
-
-export function newOper(): Oper {
-  return { Vinf: 1, alpha: 0, rho: 1, initbl: true, viscous: false, Re: 1e5, Ma: 0 }
-}
-
-export function newIsol(): Isol {
-  return {
-    AIC: empty(),
-    AIC_lu: null,
-    gamref: empty(),
-    gam: empty(),
-    sstag: 0,
-    sstag_g: new Float64Array(2),
-    sstag_ue: new Float64Array(2),
-    Istag: new Int32Array(2),
-    sgnue: empty(),
-    xi: empty(),
-    xstag: new Float64Array(2),
-    uewi: empty(),
-    uewiref: empty(),
-  }
-}
-
-export function newVsol(): Vsol {
-  return { th: empty(), ds: empty(), Is: [], wgap: empty(), ue_m: empty(), sigma_m: empty(), ue_sigma: empty(), turb: new Int32Array(0), xt: 0, Xt: new Float64Array(4) }
-}
-
-export function newGlob(): Glob {
-  return { Nsys: 0, U: empty(), dU: empty(), conv: true, R: empty(), R_U: empty(), R_x: empty(), R_V: empty() }
-}
-
-export function newPost(): Post {
-  return {
-    cp: empty(),
-    cpi: empty(),
-    cl: 0,
-    cm: 0,
-    cdpi: 0,
-    cd: 0,
-    cdf: 0,
-    cdp: 0,
-    th: empty(),
-    ds: empty(),
-    sa: empty(),
-    ue: empty(),
-    uei: empty(),
-    cf: empty(),
-    Ret: empty(),
-    Hk: empty(),
-  }
-}
+const newPanel = (): Panel => ({ N: 0, x: empty(), s: empty(), t: empty() })
 
 export function newParam(): Param {
   return {
     rtol: 1e-10,
     niglob: 50,
-    ncrit: 9.0,
-    Cuq: 1.0,
+    ncrit: 9,
+    Cuq: 1,
     Dlr: 0.9,
     SlagK: 5.6,
+    klag: 'const',
+    lwgap: 2.5,
+    dragcorr: 0,
     CtauC: 1.8,
     CtauE: 3.3,
     GA: 6.7,
     GB: 0.75,
-    GC: 18.0,
+    GC: 18,
     Minf: 0,
     Vinf: 0,
     muinf: 0,
@@ -221,18 +157,45 @@ export function newParam(): Param {
     gam: 1.4,
     KTb: 1,
     KTl: 0,
-    cps: 0,
-    simi: false,
-    turb: false,
-    wake: false,
   }
 }
 
-// copy.deepcopy(param): every Param field is a scalar, so a shallow copy is a deep copy
-export function copyParam(p: Param): Param {
-  return { ...p }
+// Model recommended for wind-turbine sections: RFOIL's G-beta constants, shear lag that depends on Hk,
+// and drag correction
+export function upgrade(p: Param): void {
+  p.GA = 6.75
+  p.GB = 0.83
+  p.klag = 'rfoil2025'
+  p.dragcorr = 'auto'
 }
 
 export function newMfoilState(): Mfoil {
-  return { geom: newGeom(), foil: newPanel(), wake: newPanel(), oper: newOper(), isol: newIsol(), vsol: newVsol(), glob: newGlob(), post: newPost(), param: newParam() }
+  return {
+    geom: { chord: 1, wakelen: 1, npoint: 1, xpoint: empty(), xref: Float64Array.of(0.25, 0) },
+    foil: newPanel(),
+    wake: newPanel(),
+    oper: { Vinf: 1, alpha: 0, rho: 1, initbl: true, viscous: false, Re: 1e5, Ma: 0 },
+    isol: {
+      LU: null,
+      nogap: false,
+      bis: empty(),
+      Bp: empty(),
+      gamref: empty(),
+      gam: empty(),
+      sstag: 0,
+      sstag_ue: new Float64Array(2),
+      uref: new Float64Array(2),
+      xstag: new Float64Array(2),
+      Istag: 0,
+      onnode: -1,
+      sgnue: empty(),
+      xi: empty(),
+      uewiref: empty(),
+      alpha_wake: NaN,
+    },
+    vsol: { Is: [], wgap: empty(), ue_mu: empty(), sgn: empty(), turb: new Uint8Array(0), Xt: new Float64Array(4), str: new Float64Array(2).fill(NaN) },
+    glob: { Nsys: 0, U: empty(), dUda: null, dxda: new Float64Array(2), alpha: 0, conv: false, hist: [] },
+    post: { cp: empty(), cpi: empty(), cl: NaN, cm: NaN, cdpi: NaN, cd: NaN, cdf: NaN, cdp: NaN, th: empty(), ds: empty(), ue: empty(), cf: empty(), Hk: empty() },
+    param: newParam(),
+  }
 }

@@ -6,6 +6,7 @@ import AirfoilPolarPlots from '~/components/analysis/AirfoilPolarPlots.vue'
 import MfoilDistributionPlots from '~/components/analysis/MfoilDistributionPlots.vue'
 import { summarizePolar } from '~/composables/useMfoil'
 import { type MfoilSlot, useMfoilRuns } from '~/composables/useMfoilRuns'
+import { extendPolar } from '~/utils/mfoil/extendPolar'
 import { smoothAirfoilCST } from '~/composables/useCSTParameters'
 import { sanitizeFilename, triggerDownload } from '~/composables/useAirfoilDownload'
 import NACAParameterEditor from '~/layers/landing/components/naca/NACAParameterEditor.vue'
@@ -127,6 +128,7 @@ const alphaMin = ref(-4)
 const alphaMax = ref(14)
 const alphaStep = ref(0.5)
 const npanel = ref<120 | 199>(120)
+const model = ref<'standard' | 'thick'>('standard')
 const smooth = ref(false)
 // Shown unless every loaded airfoil is generated; hiding it clears it so a later library airfoil starts raw
 const showSmooth = computed(() => !slots.value.length || slots.value.some(s => !isGeneratedAirfoil(s.name)))
@@ -163,7 +165,7 @@ const isRunning = computed(() => slots.value.some(s => s.mfoil.status.value === 
 const tab = ref<'polars' | 'op'>('polars')
 const followLatest = ref(true) // selected angle follows the latest finished point until the user picks one
 // A slot already finished for its key is not rerun
-const conditions = computed(() => [reynolds.value, mach.value, ncrit.value, alphas.value, npanel.value])
+const conditions = computed(() => [reynolds.value, mach.value, ncrit.value, alphas.value, npanel.value, model.value])
 
 function geometryFor(a: Airfoil) {
   const geom = { upperX: a.upper_x_coordinates!, upperY: a.upper_y_coordinates ?? [], lowerX: a.lower_x_coordinates!, lowerY: a.lower_y_coordinates ?? [] }
@@ -177,18 +179,26 @@ function geometryFor(a: Airfoil) {
   return geom
 }
 
+// Surfaces of each airfoil's last run, by name: Smooth may have been toggled since
+const ranGeometry = new Map<string, ReturnType<typeof geometryFor>>()
+
 function startRun() {
   if (!loaded.value.length || inputError.value)
     return
   followLatest.value = true
-  runAll(a => mfoilRunKey(conditions.value, smooth.value, a.name), a => ({
-    ...geometryFor(a),
-    reynolds: reynolds.value,
-    mach: mach.value,
-    ncrit: ncrit.value,
-    alphas: alphas.value,
-    npanel: npanel.value,
-  }))
+  runAll(a => mfoilRunKey(conditions.value, smooth.value, a.name), (a) => {
+    const geom = geometryFor(a)
+    ranGeometry.set(a.name, geom)
+    return {
+      ...geom,
+      reynolds: reynolds.value,
+      mach: mach.value,
+      ncrit: ncrit.value,
+      alphas: alphas.value,
+      npanel: npanel.value,
+      model: model.value,
+    }
+  })
 }
 
 const points = (s: MfoilSlot) => s.mfoil.points.value
@@ -197,10 +207,30 @@ const hasResults = computed(() => slots.value.some(s => points(s).length))
 const visibleSlots = computed(() => slots.value.filter(s => s.visible))
 const firstError = computed(() => slots.value.map(s => s.mfoil.error.value).find(e => e) ?? undefined)
 
-const polarData = computed(() => visibleSlots.value.map((s) => {
-  const c = points(s).filter(p => p.converged)
-  return { name: label(s), color: color(s), alpha: c.map(p => p.alpha), CL: c.map(p => p.cl), CD: c.map(p => p.cd), CM: c.map(p => p.cm) }
-}).filter(d => d.alpha.length))
+const extend180 = ref(false)
+const polars = computed(() => visibleSlots.value.map((s) => {
+  const pts = points(s)
+  const c = pts.filter(p => p.converged)
+  const data = { name: label(s), color: color(s), alpha: c.map(p => p.alpha), CL: c.map(p => p.cl), CD: c.map(p => p.cd), CM: c.map(p => p.cm) }
+  const geom = ranGeometry.get(s.airfoil?.name ?? '')
+  // A running polar is still incomplete: extend it once the run ends
+  if (!extend180.value || !geom || s.mfoil.status.value === 'running')
+    return { id: s.id, data, warning: null }
+  try {
+    const e = extendPolar(
+      { alpha: pts.map(p => p.alpha), cl: pts.map(p => p.cl), cd: pts.map(p => p.cd), cm: pts.map(p => p.cm), converged: pts.map(p => p.converged) },
+      { x: [...geom.upperX, ...geom.lowerX], y: [...geom.upperY, ...geom.lowerY] },
+    )
+    return { id: s.id, data: { ...data, alpha: e.alpha, CL: e.cl, CD: e.cd, CM: e.cm }, warning: null }
+  }
+  catch (err: unknown) {
+    return { id: s.id, data, warning: err instanceof Error ? err.message : 'The extension failed' }
+  }
+}).filter(p => p.data.alpha.length))
+const polarData = computed(() => polars.value.map(p => p.data))
+// A zoom window from the other α range would be stale
+const polarPlots = ref<InstanceType<typeof AirfoilPolarPlots> | null>(null)
+watch(extend180, () => polarPlots.value?.resetZoom(), { flush: 'post' })
 
 // One angle selector over every angle any slot has a result for
 const angles = computed(() => [...new Set(slots.value.flatMap(s => points(s).map(p => p.alpha)))].sort((x, y) => x - y))
@@ -292,11 +322,16 @@ function downloadCSV() {
     >
       <template #subtitle>
         Run a viscous polar with <a
+          href="https://github.com/cayetanomarmur/NFoil"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="font-medium text-primary-600 underline hover:text-primary-700"
+        >NFoil</a>, an XFOIL-style panel and boundary-layer solver based on <a
           href="https://websites.umich.edu/kfid/codes.html"
           target="_blank"
           rel="noopener noreferrer"
           class="font-medium text-primary-600 underline hover:text-primary-700"
-        >mfoil</a>, an XFOIL-style panel and boundary-layer solver, entirely in your browser.
+        >mfoil</a>, entirely in your browser.
       </template>
     </PageHeader>
 
@@ -470,6 +505,32 @@ function downloadCSV() {
             </div>
           </div>
 
+          <div class="mt-4">
+            <span id="mf-model" class="mb-1.5 block text-sm font-medium text-gray-700">Boundary-layer model</span>
+            <div class="grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1" role="radiogroup" aria-labelledby="mf-model" aria-describedby="mf-model-help">
+              <button
+                v-for="opt in ([['standard', 'Standard'], ['thick', 'Thick airfoil']] as const)"
+                :key="opt[0]"
+                type="button"
+                role="radio"
+                :aria-checked="model === opt[0]"
+                class="justify-center"
+                :class="tabButtonClasses(model === opt[0])"
+                @click="model = opt[0]"
+              >
+                {{ opt[1] }}
+              </button>
+            </div>
+            <p id="mf-model-help" class="mt-1.5 text-xs text-gray-500">
+              Thick airfoil: RFOIL-based model for thick sections (about 18 % and up). Stalls earlier and predicts more drag.
+            </p>
+          </div>
+
+          <label class="mt-4 flex cursor-pointer items-center gap-2 text-sm font-medium text-gray-700">
+            <input v-model="extend180" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500">
+            Extend polar to ±180°
+          </label>
+
           <div class="mt-5 border-t border-gray-200 pt-4">
             <VButton v-if="isRunning" type="button" color="light" block @click="stopAll">
               <Icon name="heroicons:stop" class="h-4 w-4" aria-hidden="true" />
@@ -545,13 +606,23 @@ function downloadCSV() {
             </div>
 
             <VStateBlock v-if="!loaded.length" icon="heroicons:magnifying-glass" title="Add an airfoil" description="Generate a NACA or Riblett section or search the library on the left, then run the analysis." />
-            <VStateBlock v-else-if="!hasResults && isRunning" variant="loading" title="Running mfoil" description="Results fill in as each angle finishes." />
+            <VStateBlock v-else-if="!hasResults && isRunning" variant="loading" title="Running NFoil" description="Results fill in as each angle finishes." />
             <VStateBlock v-else-if="!hasResults && firstError" variant="error" title="Analysis failed" :description="firstError" />
             <VStateBlock v-else-if="!hasResults" icon="heroicons:chart-bar" title="No results yet" description="Set the flow conditions, then run the viscous polar." />
             <VStateBlock v-else-if="!withResults.some(s => s.visible)" icon="heroicons:eye-slash" title="All airfoils are hidden" description="Turn an airfoil back on above to plot it." />
             <!-- v-if, not v-show: charts mount when their tab is visible, so canvases never size to zero -->
             <template v-else-if="tab === 'polars'">
-              <AirfoilPolarPlots v-if="polarData.length" :performance-data="polarData" :show-legend="false" />
+              <div v-if="extend180 && polarData.length" class="mb-4 space-y-1 text-xs">
+                <p class="text-gray-500">
+                  Beyond stall the polar is an empirical extrapolation, not a solution.
+                </p>
+                <template v-for="p in polars" :key="p.id">
+                  <p v-if="p.warning" class="text-warning-700" role="status">
+                    <span :class="caps(p)">{{ p.data.name }}</span> not extended: {{ p.warning }}
+                  </p>
+                </template>
+              </div>
+              <AirfoilPolarPlots v-if="polarData.length" ref="polarPlots" :performance-data="polarData" :show-legend="false" />
               <VStateBlock v-else icon="heroicons:chart-bar" title="No converged points yet" />
             </template>
             <div v-else-if="selectedAlpha !== undefined" class="space-y-4">

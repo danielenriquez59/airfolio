@@ -1,550 +1,703 @@
-// Port of the inviscid solve and viscous-inviscid coupling matrices of mfoil.py
-// (references/mfoil/mfoil.py, MIT licence, Copyright (C) 2023 Krzysztof J. Fidkowski; full notice in
-// geometry.ts). Same function names and order as the Python; conventions in types.ts.
+// Panel method, wake, stagnation point and force integration of nfoil.py
+// (references/nfoil/nfoil.py, MIT licence; full notice in geometry.ts). Conventions in types.ts.
 
 import type { Mfoil, Param } from './types.ts'
-import { copyParam } from './types.ts'
-import { get_H, get_cf, get_cp, get_rho, get_uk } from './closures.ts'
-import { luFactor, luSolve, norm2 } from './linalg.ts'
-import { TE_info, cols, cosd, panel_constsource_stream, panel_constsource_velocity, panel_linsource_stream, panel_linsource_velocity, panel_linvortex_stream, panel_linvortex_velocity, sind, space_geom } from './geometry.ts'
+import { CF, CTAUC, CTAUE, CUQ, DLR, GA, GAM, GB, GC, H0, HK, KLM, KTL, M2, MINF, MU0, NCRIT, RHO0, SLAGK, TSRAT, UK, VINF, blvar, kinematics, newV } from './closures.ts'
+import { luFactor, luSolve } from './linalg.ts'
+import { TE_info, cosd, sind, space_geom } from './geometry.ts'
+
+// ============ PANEL KERNELS ==============
+// Results go to `o` (velocities per unit strength at each panel end), so that nothing is allocated.
+
+const C0 = 0.5 / Math.PI
+const p = new Float64Array(9) // [tx, tz, x, z, d, l1, l2, t1, t2] of the last _panel call; d = 0 if degenerate
+const o = new Float64Array(4)
+
+function _panel(x1: number, z1: number, x2: number, z2: number, xi: number, zi: number): boolean {
+  let tx = x2 - x1
+  let tz = z2 - z1
+  const d = Math.sqrt(tx * tx + tz * tz)
+  if (d < 1e-15)
+    return false
+  tx /= d
+  tz /= d
+  const a = xi - x1
+  const b = zi - z1
+  const x = a * tx + b * tz
+  const z = -a * tz + b * tx
+  const r1 = Math.sqrt(x * x + z * z)
+  const r2 = Math.sqrt((x - d) * (x - d) + z * z)
+  let t1 = Math.atan2(z, x)
+  let t2 = Math.atan2(z, x - d)
+  let l1 = 0
+  let l2 = 0
+  if (r1 < 1e-9)
+    t1 = t2 = Math.PI
+  else
+    l1 = Math.log(r1)
+  if (r2 < 1e-9)
+    t1 = t2 = 0
+  else
+    l2 = Math.log(r2)
+  p[0] = tx
+  p[1] = tz
+  p[2] = x
+  p[3] = z
+  p[4] = d
+  p[5] = l1
+  p[6] = l2
+  p[7] = t1
+  p[8] = t2
+  return true
+}
+
+// panel-axes velocities (u1, w1), (u2, w2) of the two ends -> o
+function rotate(u1: number, w1: number, u2: number, w2: number): void {
+  const tx = p[0]
+  const tz = p[1]
+  o[0] = u1 * tx - w1 * tz
+  o[1] = u1 * tz + w1 * tx
+  o[2] = u2 * tx - w2 * tz
+  o[3] = u2 * tz + w2 * tx
+}
+
+function vortex_velocity(x1: number, z1: number, x2: number, z2: number, xi: number, zi: number): void {
+  if (!_panel(x1, z1, x2, z2, xi, zi)) {
+    o.fill(0)
+    return
+  }
+  const x = p[2]
+  const z = p[3]
+  const d = p[4]
+  const dl = p[5] - p[6]
+  const dt = p[8] - p[7]
+  const u2 = -(2 * z * dl - 2 * x * dt) / (4 * Math.PI * d)
+  const w2 = -(x * dl - d + z * dt) / (2 * Math.PI * d)
+  rotate(dt / (2 * Math.PI) - u2, -dl / (2 * Math.PI) - w2, u2, w2)
+}
+
+// constant-source panel: only o[0], o[1]
+function source_velocity(x1: number, z1: number, x2: number, z2: number, xi: number, zi: number): void {
+  if (!_panel(x1, z1, x2, z2, xi, zi)) {
+    o.fill(0)
+    return
+  }
+  rotate((p[5] - p[6]) / (2 * Math.PI), (p[8] - p[7]) / (2 * Math.PI), 0, 0)
+}
+
+function linsource_velocity(x1: number, z1: number, x2: number, z2: number, xi: number, zi: number): void {
+  if (!_panel(x1, z1, x2, z2, xi, zi)) {
+    o.fill(0)
+    return
+  }
+  const x = p[2]
+  const z = p[3]
+  const d = p[4]
+  const dl = p[5] - p[6]
+  const dt = p[8] - p[7]
+  const u2 = (x * dl - d + z * dt) / (2 * Math.PI * d)
+  const w2 = (-z * dl + x * dt) / (2 * Math.PI * d)
+  rotate(dl / (2 * Math.PI) - u2, dt / (2 * Math.PI) - w2, u2, w2)
+}
+
+// Streamfunction influence at the airfoil nodes of linear vortices on the airfoil, the TE panel and the
+// surface psi (A [N+1, N+1]), and of constant sources on the airfoil panels (B [N+1, N-1])
+export function airfoil_influence(X: Float64Array, tcp: number, tdp: number): [Float64Array, Float64Array] {
+  const N = X.length / 2
+  const A = new Float64Array((N + 1) * (N + 1))
+  const B = new Float64Array((N + 1) * (N - 1))
+  for (let i = 0; i < N; i++) {
+    const Ai = i * (N + 1)
+    for (let j = 0; j < N; j++) {
+      const k = j < N - 1 ? j + 1 : 0
+      if (!_panel(X[j], X[N + j], X[k], X[N + k], X[i], X[N + i]))
+        continue
+      const x = p[2]
+      const z = p[3]
+      const d = p[4]
+      const l1 = p[5]
+      const l2 = p[6]
+      const t1 = p[7]
+      const t2 = p[8]
+      const r1 = x * x + z * z
+      const r2 = (x - d) * (x - d) + z * z
+      const p1 = C0 * (z * (t2 - t1) - d + x * l1 - (x - d) * l2)
+      const p2 = (x * p1 + C0 * (0.5 * r2 * l2 - 0.5 * r1 * l1 - 0.25 * r2 + 0.25 * r1)) / d
+      let ps = C0 * (x * (t1 - t2) + d * t2 + z * l1 - z * l2)
+      ps = t1 + t2 > Math.PI ? ps - 0.25 * d : ps + 0.75 * d
+      if (j < N - 1) {
+        A[Ai + j] += p1 - p2
+        A[Ai + j + 1] += p2
+        B[i * (N - 1) + j] = ps
+      }
+      else { // trailing-edge panel: constant source and vortex
+        const q = 0.5 * tcp * ps - 0.5 * tdp * p1
+        A[Ai] -= q
+        A[Ai + N - 1] += q
+      }
+    }
+    A[Ai + N] = -1
+  }
+  return [A, B]
+}
+
+// linear-source panel: streamfunction per unit strength at each end -> o[0], o[1]
+function linsource_stream(x1: number, z1: number, x2: number, z2: number, xi: number, zi: number): void {
+  if (!_panel(x1, z1, x2, z2, xi, zi)) {
+    o.fill(0)
+    return
+  }
+  const x = p[2]
+  const z = p[3]
+  const d = p[4]
+  const t1 = p[7] < 0 ? p[7] + 2 * Math.PI : p[7]
+  const t2 = p[8] < 0 ? p[8] + 2 * Math.PI : p[8]
+  const r1 = x * x + z * z
+  const r2 = (x - d) * (x - d) + z * z
+  const p1 = C0 * (x * (t1 - t2) + t2 * d + z * (p[5] - p[6]))
+  const p2 = (x * p1 + C0 * (0.5 * r2 * t2 - 0.5 * r1 * t1 - 0.5 * z * d)) / d
+  o[0] = p1 - p2
+  o[1] = p2
+}
+
+// Two-piece linear wake sources: calls piece(start, end) for each half panel around the wake nodes, which puts its
+// influence per unit strength at each end in o[0], o[1], and adds them to the row of B that starts at r0
+function wake_pieces(Xw: Float64Array, B: Float64Array, r0: number, piece: (xa: number, za: number, xb: number, zb: number) => void): void {
+  const Nw = Xw.length / 2
+  for (let j = 0; j < Nw - 1; j++) {
+    const xa = Xw[j]
+    const za = Xw[Nw + j]
+    let xb = Xw[j + 1]
+    let zb = Xw[Nw + j + 1]
+    const xm = 0.5 * (xa + xb)
+    const zm = 0.5 * (za + zb)
+    if (j === Nw - 2) { // ghost extension
+      xb = 2 * xb - xm
+      zb = 2 * zb - zm
+    }
+    piece(xa, za, xm, zm)
+    if (j > 0) {
+      B[r0 + j] += 0.5 * o[0] + o[1]
+      B[r0 + j - 1] += 0.5 * o[0]
+    }
+    else { // up to the trailing edge, the strength of the first interval
+      B[r0 + j] += o[0] + o[1]
+    }
+    piece(xm, zm, xb, zb)
+    B[r0 + j] += o[0] + 0.5 * o[1]
+    B[r0 + (j < Nw - 2 ? j + 1 : j)] += 0.5 * o[1]
+  }
+}
+
+// Streamfunction at the airfoil nodes due to the wake sources [N+1, Nw-1]
+export function wake_source_stream(X: Float64Array, Xw: Float64Array): Float64Array {
+  const N = X.length / 2
+  const m = Xw.length / 2 - 1
+  const B = new Float64Array((N + 1) * m)
+  for (let i = 0; i < N; i++)
+    wake_pieces(Xw, B, i * m, (xa, za, xb, zb) => linsource_stream(xa, za, xb, zb, X[i], X[N + i]))
+  return B
+}
+
+// Velocity at (x, z) per unit airfoil vortex strength -> Vg [2, N]
+export function gamma_velocity(X: Float64Array, tcp: number, tdp: number, x: number, z: number, Vg: Float64Array): void {
+  const N = X.length / 2
+  Vg.fill(0)
+  for (let j = 0; j < N - 1; j++) {
+    vortex_velocity(X[j], X[N + j], X[j + 1], X[N + j + 1], x, z)
+    Vg[j] += o[0]
+    Vg[N + j] += o[1]
+    Vg[j + 1] += o[2]
+    Vg[N + j + 1] += o[3]
+  }
+  source_velocity(X[N - 1], X[2 * N - 1], X[0], X[N], x, z)
+  const u = o[0]
+  const w = o[1]
+  vortex_velocity(X[N - 1], X[2 * N - 1], X[0], X[N], x, z)
+  const f = -0.5 * tcp * u + 0.5 * tdp * (o[0] + o[2])
+  const g = -0.5 * tcp * w + 0.5 * tdp * (o[1] + o[3])
+  Vg[0] += f
+  Vg[N] += g
+  Vg[N - 1] -= f
+  Vg[2 * N - 1] -= g
+}
+
+// Wake trajectory by a predictor-corrector march along the inviscid streamline. Returns the points
+// [2, Nw], unit tangents [2, Nw], and d(wake ue)/d(gamma) [Nw, N]
+export function trace_wake(X: Float64Array, gam: Float64Array, tcp: number, tdp: number, Vx: number, Vz: number, x0: number, z0: number, sv: Float64Array): [Float64Array, Float64Array, Float64Array] {
+  const N = X.length / 2
+  const Nw = sv.length
+  const Xw = new Float64Array(2 * Nw)
+  const T = new Float64Array(2 * Nw)
+  const C = new Float64Array(Nw * N)
+  const Vg = new Float64Array(2 * N)
+  Xw[0] = x0
+  Xw[Nw] = z0
+  for (let i = 0; i < Nw - 1; i++) {
+    const ds = sv[i + 1] - sv[i]
+    for (let q = 0; q < 2; q++) {
+      const j = i + q
+      gamma_velocity(X, tcp, tdp, Xw[j], Xw[Nw + j], Vg)
+      let u = Vx
+      let w = Vz
+      for (let k = 0; k < N; k++) {
+        u += Vg[k] * gam[k]
+        w += Vg[N + k] * gam[k]
+      }
+      const v = Math.sqrt(u * u + w * w)
+      T[j] = u / v
+      T[Nw + j] = w / v
+      for (let k = 0; k < 2 * Nw; k += Nw)
+        Xw[k + i + 1] = Xw[k + i] + ds * (q === 0 ? T[k + i] : 0.5 * (T[k + i] + T[k + i + 1]))
+    }
+  }
+  for (let i = 0; i < Nw; i++) {
+    gamma_velocity(X, tcp, tdp, Xw[i], Xw[Nw + i], Vg)
+    for (let k = 0; k < N; k++) C[i * N + k] = Vg[k] * T[i] + Vg[N + k] * T[Nw + i]
+  }
+  return [Xw, T, C]
+}
+
+// Adds to C (row length m) the tangential velocity at the wake nodes due to all sources [Nw, N+Nw-2]
+export function wake_source_velocity(X: Float64Array, Xw: Float64Array, T: Float64Array, C: Float64Array, r0: number, m: number): void {
+  const N = X.length / 2
+  const Nw = Xw.length / 2
+  for (let i = 0; i < Nw; i++) {
+    const r = r0 + i * m
+    const xi = Xw[i]
+    const zi = Xw[Nw + i]
+    const tx = T[i]
+    const tz = T[Nw + i]
+    const e = i === 0 ? 1 : 0
+    for (let j = e; j < N - 1 - e; j++) {
+      source_velocity(X[j], X[N + j], X[j + 1], X[N + j + 1], xi, zi)
+      C[r + j] += o[0] * tx + o[1] * tz
+    }
+    for (let j = 0; j < Nw; j++) {
+      const jm = Math.max(j - 1, 0)
+      const jp = Math.min(j + 1, Nw - 1)
+      const xc = Xw[j]
+      const zc = Xw[Nw + j]
+      const xl = 0.5 * (Xw[jm] + xc)
+      const zl = 0.5 * (Xw[Nw + jm] + zc)
+      let xr = 0.5 * (Xw[jp] + xc)
+      let zr = 0.5 * (Xw[Nw + jp] + zc)
+      if (j === Nw - 1) {
+        xr = 2 * xc - xl
+        zr = 2 * zc - zl
+      }
+      if (i === j) {
+        const d1 = Math.sqrt((xc - xl) ** 2 + (zc - zl) ** 2)
+        const d2 = Math.sqrt((xr - xc) ** 2 + (zr - zc) ** 2)
+        if (j === 0) {
+          const dl = Math.sqrt((X[1] - X[0]) ** 2 + (X[N + 1] - X[N]) ** 2)
+          const du = Math.sqrt((X[N - 1] - X[N - 2]) ** 2 + (X[2 * N - 1] - X[2 * N - 2]) ** 2)
+          C[r] += C0 * (Math.log(dl / d2) + 1)
+          C[r + N - 2] += C0 * (Math.log(du / d2) + 1)
+          C[r + N - 1] -= C0
+        }
+        else if (j < Nw - 1) {
+          const a = 0.5 * C0 * Math.log(d1 / d2)
+          C[r + N - 2 + j] += a + C0
+          C[r + N - 1 + j] += a - C0
+        }
+      }
+      else if (j === 0) {
+        linsource_velocity(xc, zc, xr, zr, xi, zi)
+        C[r + N - 1] += o[2] * tx + o[3] * tz
+        const a = o[0] * tx + o[1] * tz
+        C[r] += a
+        C[r + N - 2] += a
+      }
+      else if (j === Nw - 1) {
+        source_velocity(xl, zl, xr, zr, xi, zi)
+        C[r + N + Nw - 3] += o[0] * tx + o[1] * tz
+      }
+      else {
+        // the source strength at the node is the average of both panels
+        linsource_velocity(xl, zl, xc, zc, xi, zi)
+        let q = o[2] * tx + o[3] * tz
+        C[r + N - 2 + j] += o[0] * tx + o[1] * tz + 0.5 * q
+        C[r + N - 1 + j] += 0.5 * q
+        linsource_velocity(xc, zc, xr, zr, xi, zi)
+        q = o[0] * tx + o[1] * tz
+        C[r + N - 2 + j] += 0.5 * q
+        C[r + N - 1 + j] += 0.5 * q + o[2] * tx + o[3] * tz
+      }
+    }
+  }
+}
+
+// Velocity along (cx, cz) at an interior point due to the airfoil vortices [N] and sources [N-1]; closes
+// the system at a sharp trailing edge. bis = [xi, zi, cx, cz]
+export function sharp_te_rows(X: Float64Array, bis: Float64Array): [Float64Array, Float64Array] {
+  const N = X.length / 2
+  const [xi, zi, cx, cz] = bis
+  const Vg = new Float64Array(2 * N)
+  const a = new Float64Array(N)
+  const b = new Float64Array(N - 1)
+  gamma_velocity(X, 0, 0, xi, zi, Vg)
+  for (let j = 0; j < N; j++) a[j] = Vg[j] * cx + Vg[N + j] * cz
+  for (let j = 0; j < N - 1; j++) {
+    source_velocity(X[j], X[N + j], X[j + 1], X[N + j + 1], xi, zi)
+    b[j] = o[0] * cx + o[1] * cz
+  }
+  return [a, b]
+}
+
+// Same, due to the wake sources [Nw-1]
+export function sharp_te_wake_row(Xw: Float64Array, bis: Float64Array): Float64Array {
+  const [xi, zi, cx, cz] = bis
+  const r = new Float64Array(Xw.length / 2 - 1)
+  wake_pieces(Xw, r, 0, (xa, za, xb, zb) => {
+    linsource_velocity(xa, za, xb, zb, xi, zi)
+    o[0] = o[0] * cx + o[1] * cz
+    o[1] = o[2] * cx + o[3] * cz
+  })
+  return r
+}
 
 // ============ POST-PROCESSING ==============
 
+// Pressure coefficient (Karman-Tsien)
+export function get_cp(u: number, q: Param): number {
+  const cp = 1 - (u / q.Vinf) ** 2
+  return q.Minf > 0 ? cp / (q.KTb + 0.5 * q.KTl * (1 + q.KTb) * cp) : cp
+}
+
+// Forces and moment by cp integration, drag by Squire-Young, and the distributions at all nodes -> M.post
+// (Python's calc_force and get_distributions)
 export function calc_force(M: Mfoil): void {
-  const chord = M.geom.chord
-  const xref = M.geom.xref
-  const alpha = M.oper.alpha
+  const { chord, xref } = M.geom
   const N = M.foil.N
   const X = M.foil.x
+  const P = M.post
+  const prm = M.param
+  const sa = sind(M.oper.alpha)
+  const ca = cosd(M.oper.alpha)
+  const n = M.glob.Nsys
+  const U = M.glob.U
 
-  // pressure coefficient at each node
-  const ue = M.oper.viscous ? M.glob.U.subarray(3 * M.glob.Nsys, 4 * M.glob.Nsys) : get_ueinv(M)
-  const cp = ue.map(u => get_cp(u, M.param)[0]) // Python also forms cp_ue, cl_ue, cl_alpha here (CL-target mode only)
-  M.post.cp = cp
-  M.post.cpi = get_ueinv(M).map(u => get_cp(u, M.param)[0]) // inviscid cp
+  const uei = get_ueinv(M)
+  const cp = (M.oper.viscous ? U.subarray(3 * n, 4 * n) : uei).map(u => get_cp(u, prm))
+  P.cp = cp
+  P.cpi = uei.map(u => get_cp(u, prm))
 
-  // lift, moment, near-field pressure cd by cp integration
   let cl = 0
   let cm = 0
   let cdpi = 0
   for (let i0 = 1; i0 <= N; i0++) {
-    const [i, ip] = i0 === N ? [0, N - 1] : [i0, i0 - 1]
+    const i = i0 === N ? 0 : i0
+    const ip = i0 === N ? N - 1 : i0 - 1
     const dxv0 = X[i] - X[ip]
     const dxv1 = X[N + i] - X[N + ip]
-    const dx10 = X[ip] - xref[0]
-    const dx11 = X[N + ip] - xref[1]
-    const dx20 = X[i] - xref[0]
-    const dx21 = X[N + i] - xref[1]
-    const dx1nds = dxv0 * dx10 + dxv1 * dx11
-    const dx2nds = dxv0 * dx20 + dxv1 * dx21
-    const dx = -dxv0 * cosd(alpha) - dxv1 * sind(alpha) // minus from CW node ordering
-    const dz = dxv1 * cosd(alpha) - dxv0 * sind(alpha) // for drag
+    const dx1nds = dxv0 * (X[ip] - xref[0]) + dxv1 * (X[N + ip] - xref[1])
+    const dx2nds = dxv0 * (X[i] - xref[0]) + dxv1 * (X[N + i] - xref[1])
     const cp1 = cp[ip]
     const cp2 = cp[i]
     const cpbar = 0.5 * (cp1 + cp2)
-    cl = cl + dx * cpbar
+    cl += (-dxv0 * ca - dxv1 * sa) * cpbar
+    cdpi += (dxv1 * ca - dxv0 * sa) * cpbar
     cm += cp1 * dx1nds / 3 + cp1 * dx2nds / 6 + cp2 * dx1nds / 6 + cp2 * dx2nds / 3
-    cdpi = cdpi + dz * cpbar
   }
-  cl /= chord
-  cm /= chord ** 2
-  cdpi /= chord
-  M.post.cl = cl
-  M.post.cm = cm
-  M.post.cdpi = cdpi
+  P.cl = cl / chord
+  P.cm = cm / (chord * chord)
+  P.cdpi = cdpi / chord
+  P.cd = P.cdf = P.cdp = 0
+  if (!M.oper.viscous)
+    return
 
-  // viscous contributions
-  let cd = 0
-  let cdf = 0
-  if (M.oper.viscous) {
-    const Nsys = M.glob.Nsys
-    const U = M.glob.U
-    const Ucol = (j: number) => Float64Array.of(U[j], U[Nsys + j], U[2 * Nsys + j], U[3 * Nsys + j])
-    const Vinf = M.param.Vinf
-    const rho = M.oper.rho
-    const qinf = 0.5 * rho * Vinf ** 2 // dynamic pressure
+  // secondary variables at all nodes, with the actual (unlimited) shape parameter
+  const pv = param_vector(M)
+  const V = newV()
+  const Vinf = prm.Vinf
+  const g1 = prm.gam - 1
+  const tau = new Float64Array(n)
+  P.th = U.slice(0, n)
+  P.ds = U.slice(n, 2 * n)
+  P.ue = new Float64Array(n)
+  P.cf = new Float64Array(n)
+  P.Hk = new Float64Array(n)
+  for (let j = 0; j < n; j++) {
+    const ds = U[n + j] - (j >= N ? M.vsol.wgap[j - N] : 0)
+    blvar(V, U[j], ds, U[2 * n + j], U[3 * n + j], M.vsol.turb[j] === 1, j >= N, pv)
+    P.ue[j] = V[UK]
+    P.cf[j] = V[CF] * (V[UK] / Vinf) ** 2 // free-stream-based cf
+    tau[j] = 0.5 * prm.rho0 / (1 + 0.5 * g1 * V[M2]) ** (1 / g1) * V[CF] * V[UK] ** 2
+    kinematics(V, U[j], ds, U[3 * n + j], pv)
+    P.Hk[j] = V[HK]
+  }
 
-    // Squire-Young relation for total drag (extrapolates theta from end of wake)
-    const Iw = M.vsol.Is[2]
-    const Ue = Ucol(Iw[Iw.length - 1]) // station at the end of the wake
-    const H = get_H(Ue)[0]
-    const uk = get_uk(Ue[3], M.param)[0]
-    cd = 2.0 * Ue[0] * (uk / Vinf) ** ((5 + H) / 2) // Python also forms cd_U here
+  // Squire-Young relation for total drag (extrapolates theta from the end of the wake)
+  const th = U[n - 1]
+  const r = P.ue[n - 1] / Vinf
+  const g = drag_factor(prm)
+  let thinf = th
+  if (g > 0 && r < 1) {
+    // momentum thickness referred to Vinf instead of ue (Ramanujam et al. 2016, eqs. 7-10): with
+    // H1 = (delta-ds)/th, thinf/th = r*H1 - r^2*(H1-1), and H1 scaled by g
+    const H1 = 3.15 + 1.72 / (Math.max(P.Hk[n - 1], 1.001) - 1)
+    thinf = th * (1 + (1 - r) * (r * (g * H1 - 1) - 1))
+  }
+  P.cd = 2 * thinf / chord * r ** ((5 + U[2 * n - 1] / th) / 2)
 
-    // skin friction drag
-    let Df = 0
-    for (let si = 0; si < 2; si++) {
-      const Is = M.vsol.Is[si]
-      const param = build_param(M, si)
-      station_param(M, param, Is[0])
-      let cf1 = 0
-      let ue1 = 0
-      let rho1 = rho
-      let x1 = M.isol.xstag
-      for (let i = 0; i < Is.length; i++) {
-        station_param(M, param, Is[i])
-        const Ui = Ucol(Is[i])
-        const cf2 = get_cf(Ui, param)[0]
-        const ue2 = get_uk(Ui[3], param)[0]
-        const rho2 = get_rho(Ui, param)[0]
-        const x2 = Float64Array.of(X[Is[i]], X[N + Is[i]])
-        const dx = (x2[0] - x1[0]) * cosd(alpha) + (x2[1] - x1[1]) * sind(alpha)
-        Df += 0.25 * (rho1 * cf1 * ue1 ** 2 + rho2 * cf2 * ue2 ** 2) * dx
-        cf1 = cf2
-        ue1 = ue2
-        x1 = x2
-        rho1 = rho2
-      }
+  // skin friction drag
+  let Df = 0
+  for (let si = 0; si < 2; si++) {
+    let x1 = M.isol.xstag[0] * ca + M.isol.xstag[1] * sa
+    let t1 = 0
+    for (const j of M.vsol.Is[si]) {
+      const x2 = X[j] * ca + X[N + j] * sa
+      Df += 0.5 * (t1 + tau[j]) * (x2 - x1)
+      x1 = x2
+      t1 = tau[j]
     }
-    cdf = Df / (qinf * chord)
   }
-  M.post.cd = cd
-  M.post.cdf = cdf
-  M.post.cdp = cd - cdf
+  P.cdf = Df / (0.5 * M.oper.rho * Vinf ** 2 * chord)
+  P.cdp = P.cd - P.cdf
 }
 
-// copy of M.param for side si: 0 = lower, 1 = upper, 2 = wake
-export function build_param(M: Mfoil, si: number): Param {
-  const param = copyParam(M.param)
-  param.wake = si === 2
-  param.turb = param.wake // the wake is fully turbulent
-  param.simi = false
-  return param
+// Factor g of the drag correction. 'auto' scales the value fitted for XFOIL, 0.4, with the equilibrium
+// shear stress: J. Aircraft 53(6), 2016, eq. 25
+export function drag_factor(q: Param): number {
+  return q.dragcorr === 'auto' ? q.GA ** 2 * q.GB / (42.0841 * 2) : q.dragcorr
 }
 
-// set turb/simi of param for station i
-export function station_param(M: Mfoil, param: Param, i: number): void {
-  param.turb = M.vsol.turb[i] !== 0
-  param.simi = M.isol.Istag.includes(i)
+// Packs the parameters used by the boundary-layer kernels
+export function param_vector(M: Mfoil): Float64Array {
+  const q = M.param
+  const v = new Float64Array(18)
+  v[VINF] = q.Vinf
+  v[MU0] = q.mu0
+  v[RHO0] = q.rho0
+  v[H0] = q.H0
+  v[TSRAT] = q.Tsrat
+  v[GAM] = q.gam
+  v[KTL] = q.KTl
+  v[MINF] = q.Minf
+  v[SLAGK] = q.SlagK
+  v[DLR] = q.Dlr
+  v[CUQ] = q.Cuq
+  v[NCRIT] = q.ncrit
+  v[CTAUC] = q.CtauC
+  v[CTAUE] = q.CtauE
+  v[GA] = q.GA
+  v[GB] = q.GB
+  v[GC] = q.GC
+  v[KLM] = q.klag === 'rfoil2025' ? 2 : 0
+  return v
 }
 
 // ============ INVISCID FUNCTIONS ==============
 
+export function init_thermo(M: Mfoil): void {
+  const q = M.param
+  const gmi = q.gam - 1
+  const rhoinf = M.oper.rho
+  const Vinf = M.oper.Vinf
+  const Minf = M.oper.Ma
+  q.Vinf = Vinf
+  q.Minf = Minf
+  q.muinf = rhoinf * Vinf * M.geom.chord / M.oper.Re
+  let finf = 1
+  if (Minf > 0) {
+    q.KTb = Math.sqrt(1 - Minf ** 2)
+    q.KTl = Minf ** 2 / (1 + q.KTb) ** 2
+    q.H0 = (1 + 0.5 * gmi * Minf ** 2) * Vinf ** 2 / (gmi * Minf ** 2) // stagnation enthalpy
+    const Tr = 1 - 0.5 * Vinf ** 2 / q.H0 // freestream/stagnation temperature ratio
+    finf = Tr ** 1.5 * (1 + q.Tsrat) / (Tr + q.Tsrat) // Sutherland's ratio
+  }
+  q.mu0 = q.muinf / finf // stagnation viscosity (Sutherland reference temperature is stagnation)
+  q.rho0 = rhoinf * (1 + 0.5 * gmi * Minf ** 2) ** (1 / gmi) // stagnation density
+}
+
 export function solve_inviscid(M: Mfoil): void {
-  if (!(M.foil.N > 0))
-    throw new Error('No panels')
   M.oper.viscous = false
   init_thermo(M)
-  M.isol.sgnue = new Float64Array(M.foil.N).fill(1) // do not distinguish sign of ue if inviscid
-  build_gamma(M, M.oper.alpha)
+  build_gamma(M)
+  M.isol.sgnue = new Float64Array(M.foil.N).fill(1) // do not distinguish the sign of ue if inviscid
   calc_force(M)
   M.glob.conv = true
 }
 
-// inviscid ue at airfoil nodes, and wake nodes if viscous with a wake
-export function get_ueinv(M: Mfoil): Float64Array {
-  if (!(M.isol.gam.length > 0))
-    throw new Error('No inviscid solution')
-  const c = cosd(M.oper.alpha)
-  const s = sind(M.oper.alpha)
+// a.(first column) + b.(second column) of the 0,90-deg solutions at every node, unsigned
+function combine(M: Mfoil, a: number, b: number): Float64Array {
+  const { gamref, uewiref, sgnue } = M.isol
   const N = M.foil.N
-  const Nw = (M.oper.viscous && M.wake.N > 0) ? M.wake.N : 0
-  const ue = new Float64Array(N + Nw)
-  const g = M.isol.gamref
-  for (let i = 0; i < N; i++) ue[i] = M.isol.sgnue[i] * (g[2 * i] * c + g[2 * i + 1] * s)
-  const w = M.isol.uewiref
-  for (let i = 0; i < Nw; i++) ue[N + i] = w[2 * i] * c + w[2 * i + 1] * s
+  const Nw = M.oper.viscous ? M.wake.N : 0
+  const u = new Float64Array(N + Nw)
+  for (let i = 0; i < N; i++) u[i] = sgnue[i] * (gamref[2 * i] * a + gamref[2 * i + 1] * b)
+  for (let i = 0; i < Nw; i++) u[N + i] = uewiref[2 * i] * a + uewiref[2 * i + 1] * b
   if (Nw > 0)
-    ue[N] = ue[N - 1] // continuity of upper surface and wake ue
-  return ue
+    u[N] = u[N - 1] // ensures continuity of upper surface and wake ue
+  return u
 }
 
-export function build_gamma(M: Mfoil, alpha: number): void {
+// Inviscid tangential velocity at every node (+ in the streamwise direction)
+export function get_ueinv(M: Mfoil): Float64Array {
+  return combine(M, cosd(M.oper.alpha), sind(M.oper.alpha))
+}
+
+// Its derivative w.r.t. the angle of attack (per radian)
+export function get_ueinv_alpha(M: Mfoil): Float64Array {
+  return combine(M, -sind(M.oper.alpha), cosd(M.oper.alpha))
+}
+
+// Vortex strengths at the current angle of attack, from the 0 and 90 deg solutions. Those depend on the
+// geometry only and are computed once: constant psi at each node, linear vorticity, Kutta condition at
+// the TE, constant source/vortex panel across a TE gap.
+export function build_gamma(M: Mfoil): void {
   const N = M.foil.N
   const X = M.foil.x
-  const n1 = N + 1
-  const A = new Float64Array(n1 * n1) // influence matrix
-  const rhs = new Float64Array(n1 * 2) // right-hand sides for 0,90
-  const [, hTE, , tcp, tdp] = TE_info(X)
-  const nogap = Math.abs(hTE) < 1e-10 * M.geom.chord
-  const XTE = cols(X, N, N - 1, 0)
-
-  for (let i = 0; i < N; i++) {
-    const xi = [X[i], X[N + i]]
-    const r = i * n1
-    for (let j = 0; j < N - 1; j++) {
-      const [aij, bij] = panel_linvortex_stream(cols(X, N, j, j + 1), xi)
-      A[r + j] += aij
-      A[r + j + 1] += bij
+  const I = M.isol
+  if (!I.LU) {
+    const n1 = N + 1
+    const [t, hTE, , tcp, tdp] = TE_info(X)
+    I.nogap = Math.abs(hTE) < 1e-10 * M.geom.chord
+    const [A, B] = airfoil_influence(X, tcp, tdp)
+    // right-hand sides [rhs0, rhs90, -B]
+    const nr = N + 1
+    const rhs = new Float64Array(n1 * nr)
+    for (let i = 0; i < N; i++) {
+      rhs[i * nr] = -X[N + i]
+      rhs[i * nr + 1] = X[i]
+      for (let j = 0; j < N - 1; j++) rhs[i * nr + 2 + j] = -B[i * (N - 1) + j]
     }
-    A[r + N] = -1 // last unknown = streamfunction value on surf
-    rhs[2 * i] = -xi[1]
-    rhs[2 * i + 1] = xi[0]
-    // TE source influence
-    const a = panel_constsource_stream(XTE, xi)
-    A[r] += -a * (0.5 * tcp)
-    A[r + N - 1] += a * (0.5 * tcp)
-    // TE vortex panel
-    const [av, bv] = panel_linvortex_stream(XTE, xi)
-    A[r] += -(av + bv) * (-0.5 * tdp)
-    A[r + N - 1] += (av + bv) * (-0.5 * tdp)
+    if (I.nogap) {
+      // sharp TE: the first and last nodes coincide, and so do their equations. As in XFOIL, replace the
+      // last one by zero internal velocity on the bisector, just inside the TE
+      const ds = Math.min(Math.hypot(X[1] - X[0], X[N + 1] - X[N]), Math.hypot(X[N - 1] - X[N - 2], X[2 * N - 1] - X[2 * N - 2]))
+      I.bis = Float64Array.of(0.5 * (X[0] + X[N - 1]) - 0.1 * ds * t[0], 0.5 * (X[N] + X[2 * N - 1]) - 0.1 * ds * t[1], t[0], t[1])
+      const [a, b] = sharp_te_rows(X, I.bis)
+      const r = N - 1
+      A.set(a, r * n1)
+      A[r * n1 + N] = 0
+      rhs[r * nr] = -t[0]
+      rhs[r * nr + 1] = -t[1]
+      for (let j = 0; j < N - 1; j++) rhs[r * nr + 2 + j] = -b[j]
+    }
+    // Kutta condition
+    A[N * n1] = 1
+    A[N * n1 + N - 1] = 1
+    I.LU = luFactor(A, n1)
+    const g = luSolve(I.LU, rhs, nr) // the last row is the surface streamfunction
+    I.gamref = new Float64Array(2 * N)
+    I.Bp = new Float64Array(N * (N - 1))
+    for (let i = 0; i < N; i++) {
+      I.gamref.set(g.subarray(i * nr, i * nr + 2), 2 * i)
+      I.Bp.set(g.subarray(i * nr + 2, i * nr + nr), i * (N - 1))
+    }
   }
-
-  // special Nth equation (extrapolation of gamma differences) if no gap
-  if (nogap) {
-    const r = (N - 1) * n1
-    A.fill(0, r, r + n1)
-    const idx = [0, 1, 2, N - 3, N - 2, N - 1]
-    const val = [1, -2, 1, -1, 2, -1]
-    idx.forEach((j, k) => (A[r + j] = val[k]))
-  }
-
-  // Kutta condition
-  A[N * n1] = 1
-  A[N * n1 + N - 1] = 1
-
-  M.isol.AIC = A
-  M.isol.AIC_lu = luFactor(A, n1)
-  const g = luSolve(M.isol.AIC_lu, rhs, 2)
-  M.isol.gamref = g.slice(0, 2 * N) // last value is surf streamfunction
-  M.isol.gam = new Float64Array(N)
-  for (let i = 0; i < N; i++) M.isol.gam[i] = g[2 * i] * cosd(alpha) + g[2 * i + 1] * sind(alpha)
+  const ca = cosd(M.oper.alpha)
+  const sa = sind(M.oper.alpha)
+  I.gam = new Float64Array(N)
+  for (let i = 0; i < N; i++) I.gam[i] = I.gamref[2 * i] * ca + I.gamref[2 * i + 1] * sa
 }
 
-// velocity at x due to gamma G on panels X [2, N] plus freestream; with dolin also V_G [2, N]
-export function inviscid_velocity(X: Float64Array, G: ArrayLike<number>, Vinf: number, alpha: number, x: ArrayLike<number>, dolin: boolean): [Float64Array, Float64Array | null] {
-  const N = X.length / 2
-  const V = new Float64Array(2)
-  const V_G = dolin ? new Float64Array(2 * N) : null
-  const [, , , tcp, tdp] = TE_info(X)
-  for (let j = 0; j < N - 1; j++) {
-    const [a, b] = panel_linvortex_velocity(cols(X, N, j, j + 1), x)
-    V[0] += a[0] * G[j] + b[0] * G[j + 1]
-    V[1] += a[1] * G[j] + b[1] * G[j + 1]
-    if (V_G) {
-      V_G[j] += a[0]
-      V_G[N + j] += a[1]
-      V_G[j + 1] += b[0]
-      V_G[N + j + 1] += b[1]
-    }
-  }
-  const XTE = cols(X, N, N - 1, 0)
-  const add = (f1: Float64Array, f2: Float64Array) => {
-    V[0] += f1[0] * G[0] + f2[0] * G[N - 1]
-    V[1] += f1[1] * G[0] + f2[1] * G[N - 1]
-    if (V_G) {
-      V_G[0] += f1[0]
-      V_G[N] += f1[1]
-      V_G[N - 1] += f2[0]
-      V_G[2 * N - 1] += f2[1]
-    }
-  }
-  // TE source influence
-  const a = panel_constsource_velocity(XTE, x, null)
-  add(a.map(v => v * (-0.5 * tcp)), a.map(v => v * 0.5 * tcp))
-  // TE vortex influence
-  const [av, bv] = panel_linvortex_velocity(XTE, x)
-  const ab = Float64Array.of(av[0] + bv[0], av[1] + bv[1])
-  add(ab.map(v => v * (0.5 * tdp)), ab.map(v => v * (-0.5 * tdp)))
-  // freestream influence
-  V[0] += Vinf * cosd(alpha)
-  V[1] += Vinf * sind(alpha)
-  return [V, V_G]
-}
-
+// Wake panels from the inviscid solution, and d(ue)/d(mass) from the influence of all sources: constant
+// strength on the airfoil panels, two-piece linear on the wake panels
 export function build_wake(M: Mfoil): void {
-  if (!(M.isol.gam.length > 0))
-    throw new Error('No inviscid solution')
   const N = M.foil.N
   const X = M.foil.x
-  const Vinf = M.oper.Vinf
-  const Nw = Math.ceil(N / 10 + 10 * M.geom.wakelen) // number of points on wake
   const S = M.foil.s
-  const ds1 = 0.5 * (S[1] - S[0] + S[N - 1] - S[N - 2]) // first nominal wake panel size
-  const sv = space_geom(ds1, M.geom.wakelen * M.geom.chord, Nw)
-  const xyw = new Float64Array(2 * Nw)
-  const tw = new Float64Array(2 * Nw)
-  const n = [X[N - 1] - X[0], X[2 * N - 1] - X[N]]
-  const t = [n[1], -n[0]]
-  if (!(t[0] > 0))
-    throw new Error('Wrong wake direction; ensure airfoil points are CCW')
-  xyw[0] = 0.5 * (X[0] + X[N - 1]) + 1e-5 * t[0] * M.geom.chord // first wake point, just behind TE
-  xyw[Nw] = 0.5 * (X[N] + X[2 * N - 1]) + 1e-5 * t[1] * M.geom.chord
-  const sw = sv.map(v => S[N - 1] + v)
-
-  const vel = (G: ArrayLike<number>, V: number, al: number, i: number) => inviscid_velocity(X, G, V, al, [xyw[i], xyw[Nw + i]], false)[0]
-  for (let i = 0; i < Nw - 1; i++) {
-    let v1 = vel(M.isol.gam, Vinf, M.oper.alpha, i)
-    const n1 = norm2(v1)
-    v1 = v1.map(v => v / n1)
-    tw[i] = v1[0]
-    tw[Nw + i] = v1[1]
-    const h = sv[i + 1] - sv[i]
-    xyw[i + 1] = xyw[i] + h * v1[0] // forward Euler (predictor) step
-    xyw[Nw + i + 1] = xyw[Nw + i] + h * v1[1]
-    let v2 = vel(M.isol.gam, Vinf, M.oper.alpha, i + 1)
-    const n2 = norm2(v2)
-    v2 = v2.map(v => v / n2)
-    tw[i + 1] = v2[0]
-    tw[Nw + i + 1] = v2[1]
-    xyw[i + 1] = xyw[i] + h * 0.5 * (v1[0] + v2[0]) // corrector step
-    xyw[Nw + i + 1] = xyw[Nw + i] + h * 0.5 * (v1[1] + v2[1])
-  }
-
-  // inviscid ue in the wake, and 0,90deg ref ue too
-  const uewi = new Float64Array(Nw)
-  const uewiref = new Float64Array(2 * Nw)
-  const g0 = M.isol.gamref.filter((_, k) => k % 2 === 0)
-  const g90 = M.isol.gamref.filter((_, k) => k % 2 === 1)
-  for (let i = 0; i < Nw; i++) {
-    const dot = (v: Float64Array) => v[0] * tw[i] + v[1] * tw[Nw + i]
-    uewi[i] = dot(vel(M.isol.gam, Vinf, M.oper.alpha, i))
-    uewiref[2 * i] = dot(vel(g0, Vinf, 0, i))
-    uewiref[2 * i + 1] = dot(vel(g90, Vinf, 90, i))
-  }
-
-  M.wake.N = Nw
-  M.wake.x = xyw
-  M.wake.s = sw
-  M.wake.t = tw
-  M.isol.uewi = uewi
-  M.isol.uewiref = uewiref
-}
-
-export function stagpoint_find(M: Mfoil): void {
-  if (!(M.isol.gam.length > 0))
-    throw new Error('No inviscid solution')
-  const N = M.foil.N
-  let j = 0
-  while (j < N - 1 && !(M.isol.gam[j] > 0)) j++ // for j in range(N): if gam[j] > 0: break
-  // j = 0 would make Python index gam[-1]; mfoil never meant that
-  if (!(j < N - 1) || j === 0)
-    throw new Error('no stagnation point')
-  const G = [M.isol.gam[j - 1], M.isol.gam[j]]
-  const S = [M.foil.s[j - 1], M.foil.s[j]]
-  M.isol.Istag = Int32Array.of(j - 1, j)
-  const den = G[1] - G[0]
-  const w1 = G[1] / den
-  const w2 = -G[0] / den
-  M.isol.sstag = w1 * S[0] + w2 * S[1]
-  const X = M.foil.x
-  M.isol.xstag = Float64Array.of(X[j - 1] * w1 + X[j] * w2, X[N + j - 1] * w1 + X[N + j] * w2)
-  const st_g1 = G[1] * (S[0] - S[1]) / (den * den)
-  M.isol.sstag_g = Float64Array.of(st_g1, -st_g1)
-  M.isol.sgnue = new Float64Array(N).map((_, i) => i >= j ? 1 : -1)
-  const xi = new Float64Array(N + M.wake.N)
-  for (let i = 0; i < N; i++) xi[i] = Math.abs(M.foil.s[i] - M.isol.sstag)
-  for (let i = 0; i < M.wake.N; i++) xi[N + i] = M.wake.s[i] - M.isol.sstag
-  M.isol.xi = xi
-}
-
-// ============ VISCOUS SETUP ==============
-
-export function calc_ue_m(M: Mfoil): void {
-  if (!(M.isol.gam.length > 0))
-    throw new Error('No inviscid solution')
-  const N = M.foil.N
-  const Nw = M.wake.N
-  if (!(Nw > 0))
-    throw new Error('No wake')
-  const X = M.foil.x
-  const W = M.wake.x
-  const WT = M.wake.t
-  const P = N + Nw - 2 // number of panels (sources)
-
-  // Cgam = d(wake uei)/d(gamma) [Nw, N]
-  const Cgam = new Float64Array(Nw * N)
-  for (let i = 0; i < Nw; i++) {
-    const V_G = inviscid_velocity(X, M.isol.gam, 0, 0, [W[i], W[Nw + i]], true)[1]!
-    for (let k = 0; k < N; k++) Cgam[i * N + k] = V_G[k] * WT[i] + V_G[N + k] * WT[Nw + i]
-  }
-
-  // B = d(airfoil surf streamfunction)/d(source) [N+1, P]
-  const B = new Float64Array((N + 1) * P)
-  for (let i = 0; i < N; i++) {
-    const xi = [X[i], X[N + i]]
-    const r = i * P
-    for (let j = 0; j < N - 1; j++) B[r + j] = panel_constsource_stream(cols(X, N, j, j + 1), xi)
-    for (let j = 0; j < Nw - 1; j++) {
-      // left, mid, right coords on wake panel j: [x0, xm, x2, z0, zm, z2]
-      const Xj = Float64Array.of(W[j], 0.5 * (W[j] + W[j + 1]), W[j + 1], W[Nw + j], 0.5 * (W[Nw + j] + W[Nw + j + 1]), W[Nw + j + 1])
-      if (j === Nw - 2) { // ghost extension at last point
-        Xj[2] = 2 * Xj[2] - Xj[1]
-        Xj[5] = 2 * Xj[5] - Xj[4]
-      }
-      let [a, b] = panel_linsource_stream(cols(Xj, 3, 0, 1), xi) // left half panel
-      if (j > 0) {
-        B[r + N - 1 + j] += 0.5 * a + b
-        B[r + N - 1 + j - 1] += 0.5 * a
-      }
-      else {
-        B[r + N - 1 + j] += b
-      }
-      [a, b] = panel_linsource_stream(cols(Xj, 3, 1, 2), xi) // right half panel
-      B[r + N - 1 + j] += a + 0.5 * b
-      if (j < Nw - 2)
-        B[r + N - 1 + j + 1] += 0.5 * b
-      else
-        B[r + N - 1 + j] += 0.5 * b
-    }
-  }
-
-  // Bp = -inv(AIC) * B [N, P] = d(airfoil gamma)/d(source); last row of the solve dropped
-  const Bp = luSolve(M.isol.AIC_lu!, B, P).subarray(0, N * P).map(v => -v)
-
-  // Csig = d(wake uei)/d(source) [Nw, P]
-  const Csig = new Float64Array(Nw * P)
-  const c = 0.5 / Math.PI
-  for (let i = 0; i < Nw; i++) {
-    const xi = [W[i], W[Nw + i]]
-    const ti = [WT[i], WT[Nw + i]]
-    const r = i * P
-    // first/last airfoil panel effects on i=0 wake point handled separately
-    const jstart = i === 0 ? 1 : 0
-    const jend = i === 0 ? N - 2 : N - 1
-    for (let j = jstart; j < jend; j++) Csig[r + j] = panel_constsource_velocity(cols(X, N, j, j + 1), xi, ti)
-
-    // piecewise linear sources across wake panel halves (else singular)
-    for (let j = 0; j < Nw; j++) {
-      const I = [Math.max(j - 1, 0), j, Math.min(j + 1, Nw - 1)] // left, self, right
-      const Xj = Float64Array.of(W[I[0]], W[I[1]], W[I[2]], W[Nw + I[0]], W[Nw + I[1]], W[Nw + I[2]])
-      for (const o of [0, 3]) {
-        Xj[o] = 0.5 * (Xj[o] + Xj[o + 1]) // left midpoint
-        Xj[o + 2] = 0.5 * (Xj[o + 1] + Xj[o + 2]) // right midpoint
-        if (j === Nw - 1)
-          Xj[o + 2] = 2 * Xj[o + 1] - Xj[o] // ghost extension at last point
-      }
-      const d1 = norm2([Xj[1] - Xj[0], Xj[4] - Xj[3]]) // left half-panel length
-      const d2 = norm2([Xj[2] - Xj[1], Xj[5] - Xj[4]]) // right half-panel length
-      if (i === j) {
-        if (j === 0) { // first point: special TE system (three panels meet)
-          const dl = norm2([X[1] - X[0], X[N + 1] - X[N]]) // lower surface panel length
-          const du = norm2([X[N - 1] - X[N - 2], X[2 * N - 1] - X[2 * N - 2]]) // upper surface panel length
-          Csig[r] += c * (Math.log(dl / d2) + 1)
-          Csig[r + N - 2] += c * (Math.log(du / d2) + 1)
-          Csig[r + N - 1] += -c
-        }
-        else if (j < Nw - 1) { // last point: no self effect of last panel (ghost extension)
-          const aa = (0.25 / Math.PI) * Math.log(d1 / d2)
-          Csig[r + N - 1 + j - 1] += aa + c
-          Csig[r + N - 1 + j] += aa - c
-        }
-      }
-      else if (j === 0) { // first point only has a half panel on the right
-        const [a, b] = panel_linsource_velocity(cols(Xj, 3, 1, 2), xi, ti)
-        Csig[r + N - 1] += b // right half panel effect
-        Csig[r] += a // lower airfoil panel effect
-        Csig[r + N - 2] += a // upper airfoil panel effect
-      }
-      else if (j === Nw - 1) { // last point has a constant source ghost extension
-        Csig[r + N + Nw - 3] += panel_constsource_velocity(cols(Xj, 3, 0, 2), xi, ti)
-      }
-      else { // half panel on left and right
-        const [a1, b1] = panel_linsource_velocity(cols(Xj, 3, 0, 1), xi, ti)
-        const [a2, b2] = panel_linsource_velocity(cols(Xj, 3, 1, 2), xi, ti)
-        Csig[r + N - 1 + j - 1] += a1 + 0.5 * b1
-        Csig[r + N - 1 + j] += 0.5 * a2 + b2
-      }
-    }
-  }
-
-  // ue_sigma = [Bp; Dw] [N+Nw, P], Dw = Cgam*Bp + Csig with first row = TE ue row of Bp
-  const ue_sigma = new Float64Array((N + Nw) * P)
-  ue_sigma.set(Bp)
-  for (let i = 0; i < Nw; i++) {
-    const row = ue_sigma.subarray((N + i) * P, (N + i + 1) * P)
-    if (i === 0) {
-      row.set(Bp.subarray((N - 1) * P))
-      continue
-    }
-    for (let k = 0; k < N; k++) {
-      const g = Cgam[i * N + k]
-      for (let q = 0; q < P; q++) row[q] += g * Bp[k * P + q]
-    }
-    for (let q = 0; q < P; q++) row[q] += Csig[i * P + q]
-  }
-  M.vsol.ue_sigma = ue_sigma
-
-  rebuild_ue_m(M)
-}
-
-// sigma_m is stored dense [N+Nw-2, N+Nw] (two nonzeros per row). Cost: O((N+Nw)^2) to fill
-// plus O((N+Nw)^2 * 2) for ue_m = diag(sgue) ue_sigma sigma_m, using the two nonzeros per row.
-export function rebuild_ue_m(M: Mfoil): void {
-  if (!(M.vsol.ue_sigma.length > 0))
-    throw new Error('Need ue_sigma to build ue_m')
-  const N = M.foil.N
-  const Nw = M.wake.N
-  const P = N + Nw - 2
-  const Ns = N + Nw
-  if (M.vsol.sigma_m.length !== P * Ns)
-    M.vsol.sigma_m = new Float64Array(P * Ns)
-  const sm = M.vsol.sigma_m.fill(0)
-  // column pair [c, c+1] of each row's two nonzeros, and their values
-  const c0 = new Int32Array(P)
-  for (let i = 0; i < N - 1; i++) {
-    const ds = M.foil.s[i + 1] - M.foil.s[i]
-    // at stagnation: ue = K*s, dstar = const, m = K*s*dstar, sigma = dm/ds = m/s (separate for each side)
-    c0[i] = i
-    sm[i * Ns + i] = M.isol.sgnue[i] * -1 / ds
-    sm[i * Ns + i + 1] = M.isol.sgnue[i + 1] * 1 / ds
-  }
-  for (let i = 0; i < Nw - 1; i++) {
-    const ds = M.wake.s[i + 1] - M.wake.s[i]
-    const r = N - 1 + i
-    c0[r] = N + i
-    sm[r * Ns + N + i] = -1 / ds
-    sm[r * Ns + N + i + 1] = 1 / ds
-  }
-
-  // ue_m = diag(sgue) * ue_sigma * sigma_m [N+Nw, N+Nw]
-  const us = M.vsol.ue_sigma
-  const ue_m = new Float64Array(Ns * Ns)
-  for (let i = 0; i < Ns; i++) {
-    const sg = i < N ? M.isol.sgnue[i] : 1
-    for (let r = 0; r < P; r++) {
-      const v = sg * us[i * P + r]
-      const c = c0[r]
-      ue_m[i * Ns + c] += v * sm[r * Ns + c]
-      ue_m[i * Ns + c + 1] += v * sm[r * Ns + c + 1]
-    }
-  }
-  M.vsol.ue_m = ue_m
-}
-
-export function init_thermo(M: Mfoil): void {
-  const p = M.param
-  const g = p.gam
-  const gmi = g - 1
-  const rhoinf = M.oper.rho
+  const I = M.isol
+  const chord = M.geom.chord
   const Vinf = M.oper.Vinf
-  p.Vinf = Vinf
-  p.muinf = rhoinf * Vinf * M.geom.chord / M.oper.Re
-  const Minf = M.oper.Ma
-  p.Minf = Minf
-  let finf = 1 // incompressible case
-  if (Minf > 0) {
-    p.KTb = Math.sqrt(1 - Minf ** 2) // Karman-Tsien beta
-    p.KTl = Minf ** 2 / (1 + p.KTb) ** 2 // Karman-Tsien lambda
-    p.H0 = (1 + 0.5 * gmi * Minf ** 2) * Vinf ** 2 / (gmi * Minf ** 2) // stagnation enthalpy
-    const Tr = 1 - 0.5 * Vinf ** 2 / p.H0 // freestream/stagnation temperature ratio
-    finf = Tr ** 1.5 * (1 + p.Tsrat) / (Tr + p.Tsrat) // Sutherland's ratio
-    p.cps = 2 / (g * Minf ** 2) * (((1 + 0.5 * gmi * Minf ** 2) / (1 + 0.5 * gmi)) ** (g / gmi) - 1)
+  const Nw = Math.ceil(N / 10 + 10 * M.geom.wakelen)
+  const [t, , , tcp, tdp] = TE_info(X)
+  const ds1 = 0.5 * (S[1] - S[0] + S[N - 1] - S[N - 2]) // first nominal wake panel size
+  const sv = space_geom(ds1, M.geom.wakelen * chord, Nw)
+  const tw = I.nogap ? t : [X[2 * N - 1] - X[N], -(X[N - 1] - X[0])]
+  if (!(tw[0] > 0))
+    throw new Error('Wrong wake direction; ensure airfoil points are CCW')
+  const x0 = 0.5 * (X[0] + X[N - 1]) + 1e-5 * tw[0] * chord // first wake point, just behind the TE
+  const z0 = 0.5 * (X[N] + X[2 * N - 1]) + 1e-5 * tw[1] * chord
+  const [Xw, T, Cgam] = trace_wake(X, I.gam, tcp, tdp, Vinf * cosd(M.oper.alpha), Vinf * sind(M.oper.alpha), x0, z0, sv)
+  M.wake = { N: Nw, x: Xw, s: sv.map(s => S[N - 1] + s), t: T }
+  // inviscid ue in the wake at 0,90 deg
+  I.uewiref = new Float64Array(2 * Nw)
+  for (let i = 0; i < Nw; i++) {
+    for (let k = 0; k < 2; k++) {
+      let u = Vinf * T[k * Nw + i]
+      for (let j = 0; j < N; j++) u += Cgam[i * N + j] * I.gamref[2 * j + k]
+      I.uewiref[2 * i + k] = u
+    }
   }
-  p.mu0 = p.muinf / finf
-  p.rho0 = rhoinf * (1 + 0.5 * gmi * Minf ** 2) ** (1 / gmi)
+  I.alpha_wake = M.oper.alpha
+
+  // F = d(unsigned ue)/d(source) [N+Nw, N+Nw-2]
+  const n = N + Nw
+  const m = n - 2
+  const Bw = wake_source_stream(X, Xw)
+  if (I.nogap)
+    Bw.set(sharp_te_wake_row(Xw, I.bis), (N - 1) * (Nw - 1))
+  const gw = luSolve(I.LU!, Bw, Nw - 1)
+  const F = new Float64Array(n * m)
+  for (let i = 0; i < N; i++) {
+    F.set(I.Bp.subarray(i * (N - 1), (i + 1) * (N - 1)), i * m)
+    for (let j = 0; j < Nw - 1; j++) F[i * m + N - 1 + j] = -gw[i * (Nw - 1) + j]
+  }
+  for (let i = 0; i < Nw; i++) {
+    const f = F.subarray((N + i) * m, (N + i + 1) * m)
+    for (let k = 0; k < N; k++) {
+      const c = Cgam[i * N + k]
+      const b = F.subarray(k * m, k * m + m)
+      for (let j = 0; j < m; j++) f[j] += c * b[j]
+    }
+  }
+  wake_source_velocity(X, Xw, T, F, N * m, m)
+  F.copyWithin(N * m, (N - 1) * m, N * m) // first wake point has the same ue as the TE
+  // d(ue)/d(mass) = F d(source)/d(mass), source = dm/ds on each panel
+  const D = new Float64Array(n * n)
+  for (let j = 0; j < m; j++) {
+    const a = j < N - 1 ? j : j + 1 // first node of the panel
+    const ds = j < N - 1 ? S[j + 1] - S[j] : sv[j - N + 2] - sv[j - N + 1]
+    for (let i = 0; i < n; i++) {
+      const f = F[i * m + j] / ds
+      D[i * n + a] -= f
+      D[i * n + a + 1] += f
+    }
+  }
+  M.vsol.ue_mu = D
 }
 
-const range = (a: number, b: number, step = 1) => Int32Array.from({ length: Math.max(0, Math.ceil((b - a) / step)) }, (_, k) => a + k * step)
-
-export function identify_surfaces(M: Mfoil): void {
-  M.vsol.Is = [
-    range(M.isol.Istag[0], -1, -1),
-    range(M.isol.Istag[1], M.foil.N),
-    range(M.foil.N, M.foil.N + M.wake.N),
-  ]
-}
-
+// Height (delta*) of dead air in the wake: cubic extrapolation of the TE gap (Drela, IBL for Blunt
+// Trailing Edges, 1989, 89-2166-CP)
 export function set_wake_gap(M: Mfoil): void {
-  let [, hTE, dtdx] = TE_info(M.foil.x)
-  const flen = 2.5 // length-scale factor
-  dtdx = Math.min(Math.max(dtdx, -3 / flen), 3 / flen) // clip TE thickness slope
+  const [, hTE, dtdx0] = TE_info(M.foil.x)
+  const flen = M.param.lwgap
+  const dtdx = Math.min(Math.max(dtdx0, -3 / flen), 3 / flen) // clip TE thickness slope
   const Lw = flen * hTE
-  const wgap = new Float64Array(M.wake.N)
-  for (let i = 0; i < M.wake.N; i++) {
-    const xib = (M.isol.xi[M.foil.N + i] - M.isol.xi[M.foil.N]) / Lw // NaN/Inf for a sharp TE -> 0 gap
-    if (xib <= 1)
-      wgap[i] = hTE * (1 + (2 + flen * dtdx) * xib) * (1 - xib) ** 2
-  }
-  M.vsol.wgap = wgap
+  M.vsol.wgap = M.wake.s.map((s) => {
+    const xib = (s - M.wake.s[0]) / Lw
+    return (Lw > 0 && xib <= 1) ? hTE * (1 + (2 + flen * dtdx) * xib) * (1 - xib) ** 2 : 0
+  })
+}
+
+const range = (n: number, f: (i: number) => number) => Int32Array.from({ length: n }, (_, i) => f(i))
+
+// Sets the stagnation point between nodes Istag and Istag+1, where the (positive) edge velocities are u0
+// and u1, and all quantities that depend on it
+export function set_stag(M: Mfoil, Istag: number, u0: number, u1: number): void {
+  const N = M.foil.N
+  const S = M.foil.s
+  const X = M.foil.x
+  const I = M.isol
+  I.Istag = Istag
+  I.uref = Float64Array.of(u0, u1)
+  I.sgnue = new Float64Array(N).fill(-1, 0, Istag + 1).fill(1, Istag + 1)
+  M.vsol.sgn = new Float64Array(N + M.wake.N).fill(1)
+  M.vsol.sgn.set(I.sgnue)
+  M.vsol.Is = [range(Istag + 1, i => Istag - i), range(N - Istag - 1, i => Istag + 1 + i), range(M.wake.N, i => N + i)]
+  const den = u0 + u1
+  const w1 = u1 / den
+  const w2 = u0 / den
+  const k = Istag + 1
+  I.sstag = w1 * S[Istag] + w2 * S[k]
+  I.xstag = Float64Array.of(w1 * X[Istag] + w2 * X[k], w1 * X[N + Istag] + w2 * X[N + k])
+  const f = (S[k] - S[Istag]) / (den * den)
+  I.sstag_ue = Float64Array.of(u1 * f, -u0 * f)
+  I.xi = new Float64Array(N + M.wake.N)
+  for (let i = 0; i < N; i++) I.xi[i] = Math.abs(S[i] - I.sstag)
+  for (let i = 0; i < M.wake.N; i++) I.xi[N + i] = M.wake.s[i] - I.sstag
 }

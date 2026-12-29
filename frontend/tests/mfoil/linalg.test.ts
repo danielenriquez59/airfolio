@@ -27,21 +27,22 @@ describe('LU', () => {
     assert.deepEqual(Array.from(A), [2, 1, 1, 4, -6, 0, -2, 7, 2]) // input untouched
   })
 
-  it('has a small residual on a seeded random 200x200 system', () => {
-    let seed = 12345
-    const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5
-    const n = 200
-    const A = new Float64Array(n * n).map(rand)
-    const b = new Float64Array(n).map(rand)
-    const x = solve(A, b, n)
-    const r = new Float64Array(n)
-    for (let i = 0; i < n; i++) {
-      let s = -b[i]
-      for (let j = 0; j < n; j++) s += A[i * n + j] * x[j]
-      r[i] = s
-    }
-    assert.ok(norm2(r) < 1e-12 * norm2(b) * n, `residual ${norm2(r)}`)
-  })
+  for (const n of [5, 7, 200, 231]) { // the factorization works in blocks of 4 columns and 2 rows
+    it(`has a small residual on a seeded random ${n}x${n} system`, () => {
+      let seed = 12345
+      const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5
+      const A = new Float64Array(n * n).map(rand)
+      const b = new Float64Array(n).map(rand)
+      const x = solve(A, b, n)
+      const r = new Float64Array(n)
+      for (let i = 0; i < n; i++) {
+        let s = -b[i]
+        for (let j = 0; j < n; j++) s += A[i * n + j] * x[j]
+        r[i] = s
+      }
+      assert.ok(norm2(r) < 1e-12 * norm2(b) * n, `residual ${norm2(r)}`)
+    })
+  }
 
   it('rejects a singular matrix', () => {
     assert.throws(() => luFactor(Float64Array.of(1, 2, 2, 4), 2), /singular/)

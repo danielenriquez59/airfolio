@@ -1,406 +1,533 @@
-// Boundary-layer station residuals of mfoil (references/mfoil/mfoil.py), same names as the Python.
-// Two-station states U are [4, 2] row-major: U[k*2 + j] is component k (th, ds, sa, ue) of station j.
-// Jacobians w.r.t. U are [r, 8] row-major with columns [U1 (4), U2 (4)].
+// Boundary-layer residual kernels and small dense eliminations of nfoil.py
+// (references/nfoil/nfoil.py, MIT licence; full notice in geometry.ts). Forced transition is not ported.
+//
+// A station state is U = [th, ds, sa, ue] (sa: amplification n if laminar, sqrt(ctau) if turbulent; ds
+// without the wake gap in these kernels). Matrices are flat row-major with the row length given in the
+// comments. Scratch arrays are module-level: the kernels do not allocate.
 
-import type { Mfoil, Param } from './types.ts'
-import { copyParam } from './types.ts'
-import { get_H, get_Hk, get_Hs, get_Hss, get_Hw, get_Mach2, get_Ret, get_Us, get_cDixt, get_cf, get_cfxt, get_cteq, get_cttr, get_damp, get_de, get_uk, get_upw, get_uq, upwind } from './closures.ts'
+import { CDI, CF, CTAUC, CTAUE, CTEQ, CUQ, DE, DLR, GA, GAM, GB, GC, H, HK, HS, HSS, M2, NCRIT, RET, UK, US, amp_rate, blvar, cf_lam, cf_turb, kinematics, newV, pmax, shear_lag } from './closures.ts'
 
-type Vec = Float64Array
+const W = newV()
+const c4 = new Float64Array(4)
+const am = new Float64Array(9)
 
-function V(f: (i: number) => number, n = 4): Vec {
-  const r = new Float64Array(n)
-  for (let i = 0; i < n; i++) r[i] = f(i)
-  return r
-}
-
-const col = (U: Vec, j: number): Vec => Float64Array.of(U[j], U[2 + j], U[4 + j], U[6 + j])
-const stack = (a: Vec, b: Vec): Vec => Float64Array.of(a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3])
-const dot = (a: Vec, b: Vec): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
-
-// -------------------------------------------------------------------------------
-// Returns [Ust (4), Ust_U [4, 8], Ust_x [4, 2], xst]. Inputs are not modified.
-export function stagnation_state(U: Vec, x: Vec): [Vec, Vec, Vec, number] {
-  const U1 = col(U, 0)
-  const U2 = col(U, 1)
-  const x1 = x[0]
-  const x2 = x[1]
-  const dx = x2 - x1
-  const dx_x = [-1, 1]
-  const rx = x2 / x1
-  const rx_x = [-rx / x1, 1 / x1]
-
-  // linear extrapolation weights and stagnation state
-  const w1 = x2 / dx
-  const w1_x = V(j => -w1 / dx * dx_x[j] + [0, 1][j] / dx, 2)
-  const w2 = -x1 / dx
-  const w2_x = V(j => -w2 / dx * dx_x[j] + [-1, 0][j] / dx, 2)
-  const Ust = V(i => U1[i] * w1 + U2[i] * w2)
-
-  // quadratic extrapolation of the edge velocity for better slope, ue=K*x
-  const wk1 = rx / dx
-  const wk1_x = V(j => rx_x[j] / dx - wk1 / dx * dx_x[j], 2)
-  const wk2 = -1 / (rx * dx)
-  const wk2_x = V(j => -wk2 * (rx_x[j] / rx + dx_x[j] / dx), 2)
-  const K = wk1 * U1[3] + wk2 * U2[3]
-  const K_x = V(j => U1[3] * wk1_x[j] + U2[3] * wk2_x[j], 2)
-
-  // stagnation coord cannot be zero, but must be small
-  const xst = 1e-6
-  Ust[3] = K * xst // linear dep of ue on x near stagnation
-  const Ust_U = new Float64Array(32)
-  for (let i = 0; i < 3; i++) {
-    Ust_U[i * 8 + i] = w1
-    Ust_U[i * 8 + 4 + i] = w2
+// Residuals R (momentum, shape, amplification/lag) over an interval; A1, A2 [3 x 4]: d/dU1, d/dU2;
+// Rx [3 x 2]: d/d(x1, x2); g1, g2: wake gaps
+export function bldif(R: Float64Array, A1: Float64Array, A2: Float64Array, Rx: Float64Array, V1: Float64Array, V2: Float64Array, U1: Float64Array, U2: Float64Array, x1: number, x2: number, g1: number, g2: number, turb: boolean, wake: boolean, simi: boolean, P: Float64Array): void {
+  const th1 = U1[0]
+  const th2 = U2[0]
+  const Hk1 = V1[HK]
+  const Hk2 = V2[HK]
+  // upwinding weight
+  const C = (wake ? 1 : 5) / (Hk2 * Hk2)
+  const la = Math.log(Math.abs((Hk2 - 1) / (Hk1 - 1)))
+  let ls = la * la
+  let dl = 2 * la
+  if (ls > 15) {
+    ls = 15
+    dl = 0
   }
-  Ust_U[24 + 3] = wk1 * xst
-  Ust_U[24 + 7] = wk2 * xst
-  const Ust_x = new Float64Array(8)
-  for (let i = 0; i < 3; i++)
-    for (let j = 0; j < 2; j++) Ust_x[i * 2 + j] = U1[i] * w1_x[j] + U2[i] * w2_x[j]
-  Ust_x[6] = K_x[0] * xst
-  Ust_x[7] = K_x[1] * xst
-  return [Ust, Ust_U, Ust_x, xst]
-}
+  const ex = 0.5 * Math.exp(-ls * C)
+  const upw = 1 - ex
+  const upw1 = -ex * C * dl / (Hk1 - 1) // d/dHk1
+  const upw2 = ex * (C * dl / (Hk2 - 1) - 2 * ls * C / Hk2) // d/dHk2
+  const um = 1 - upw
 
-// -------------------------------------------------------------------------------
-// Thwaites stagnation-point initialization: returns [th, ds].
-export function thwaites_init(K: number, nu: number): [number, number] {
-  const th = Math.sqrt(0.45 * nu / (6 * K)) // momentum thickness
-  return [th, 2.2 * th] // ds = Hstag*th
-}
-
-// -------------------------------------------------------------------------------
-// Combined laminar + turbulent residual over a transition interval: [R (3), R_U [3, 8], R_x [3, 2]].
-// Reads M.param (the residuals use a fresh copy of it, like build_param(M, 0)) and writes M.vsol.xt.
-// param (laminar side) supplies ncrit and the amplification closures; it is not modified.
-export function residual_transition(M: Mfoil, param: Param, x: Vec, U: Vec, Aux: Vec): [Vec, Vec, Vec] {
-  const U1 = col(U, 0)
-  const U2 = col(U, 1)
-  const sa = [U[4], U[5]]
-
-  // interval
-  const x1 = x[0]
-  const x2 = x[1]
-  const dx = x2 - x1
-
-  // determine transition location (xt) using amplification equation
-  let xt = x1 + 0.5 * dx // guess
-  const ncrit = param.ncrit // critical amp factor
-  const nNewton = 20
-  let w1 = 0
-  let w2 = 0
-  let Ut = new Float64Array(4)
-  let Ut_xt = new Float64Array(4)
-  let damp1 = 0
-  let damp1_U1 = new Float64Array(4)
-  let dampt = 0
-  let dampt_Ut = new Float64Array(4)
-  let Rxt_xt = 0
-  for (let iNewton = 0; iNewton < nNewton; iNewton++) {
-    w2 = (xt - x1) / dx
-    w1 = 1 - w2 // weights
-    Ut = V(i => w1 * U1[i] + w2 * U2[i]) // state at xt
-    Ut_xt = V(i => (U2[i] - U1[i]) / dx)
-    Ut[2] = ncrit // amplification at transition
-    Ut_xt[2] = 0
-    ;[damp1, damp1_U1] = get_damp(U1, param)
-    ;[dampt, dampt_Ut] = get_damp(Ut, param)
-    dampt_Ut[2] = 0
-    const Rxt = ncrit - sa[0] - 0.5 * (xt - x1) * (damp1 + dampt)
-    Rxt_xt = -0.5 * (damp1 + dampt) - 0.5 * (xt - x1) * dot(dampt_Ut, Ut_xt)
-    let dxt = -Rxt / Rxt_xt
-    const dmax = 0.2 * dx * (1.1 - iNewton / nNewton)
-    if (Math.abs(dxt) > dmax)
-      dxt = dxt * dmax / Math.abs(dxt)
-    if (Math.abs(Rxt) < 1e-10)
-      break
-    xt += dxt // without a break, xt moves past the state the derivatives below use (as in the Python)
+  const Hs1 = V1[HS]
+  const Hs2 = V2[HS]
+  const uk1 = V1[UK]
+  const uk2 = V2[UK]
+  let thlog = 0
+  let hslog = 0
+  let uelog = 1
+  let xlog = 1
+  let dd = 0
+  let dx = 0.5 * (x1 + x2)
+  let dx1 = 0.5
+  let dx2 = 0.5
+  if (!simi) {
+    thlog = Math.log(th2 / th1)
+    hslog = Math.log(Hs2 / Hs1)
+    uelog = Math.log(uk2 / uk1)
+    xlog = Math.log(x2 / x1)
+    dd = 1
+    dx = x2 - x1
+    dx1 = -1
+    dx2 = 1
   }
-  M.vsol.xt = xt // save transition location
+  const ha = 0.5 * (V1[H] + V2[H])
+  const hw1 = g1 / th1
+  const hw2 = g2 / th2
+  const hw = 0.5 * (hw1 + hw2)
+  const ma = 0.5 * (V1[M2] + V2[M2])
 
-  // prepare for xt linearizations
-  const Rxt_U = V(i => -0.5 * (xt - x1) * (i < 4 ? damp1_U1[i] + dampt_Ut[i] * w1 : dampt_Ut[i - 4] * w2), 8)
-  Rxt_U[2] -= 1
-  const Ut_x1 = V(i => (U2[i] - U1[i]) * (w2 - 1) / dx) // at fixed xt
-  const Ut_x2 = V(i => (U2[i] - U1[i]) * (-w2) / dx)
-  Ut_x1[2] = 0 // amp at xt is always ncrit
-  Ut_x2[2] = 0
-  const Rxt_x1 = 0.5 * (damp1 + dampt) - 0.5 * (xt - x1) * dot(dampt_Ut, Ut_x1)
-  const Rxt_x2 = -0.5 * (xt - x1) * dot(dampt_Ut, Ut_x2)
-
-  // sensitivity of xt w.r.t. U,x from Rxt(xt,U,x) = 0 constraint
-  const xt_U = V(i => -Rxt_U[i] / Rxt_xt, 8)
-  const xt_U1 = xt_U.subarray(0, 4)
-  const xt_U2 = xt_U.subarray(4, 8)
-  const xt_x1 = -Rxt_x1 / Rxt_xt
-  const xt_x2 = -Rxt_x2 / Rxt_xt
-
-  // include derivatives w.r.t. xt in Ut_x1 and Ut_x2
-  for (let i = 0; i < 4; i++) {
-    Ut_x1[i] += Ut_xt[i] * xt_x1
-    Ut_x2[i] += Ut_xt[i] * xt_x2
-  }
-
-  // sensitivity of Ut w.r.t. U1 and U2 ([4, 4] row-major)
-  const Ut_U1 = V(k => (Math.floor(k / 4) === k % 4 ? w1 : 0) + (U2[Math.floor(k / 4)] - U1[Math.floor(k / 4)]) * xt_U1[k % 4] / dx, 16)
-  const Ut_U2 = V(k => (Math.floor(k / 4) === k % 4 ? w2 : 0) + (U2[Math.floor(k / 4)] - U1[Math.floor(k / 4)]) * xt_U2[k % 4] / dx, 16)
-
-  // laminar and turbulent states at transition
-  const Utl = Float64Array.from(Ut)
-  const Utl_U1 = Float64Array.from(Ut_U1)
-  const Utl_U2 = Float64Array.from(Ut_U2)
-  const Utl_x1 = Float64Array.from(Ut_x1)
-  const Utl_x2 = Float64Array.from(Ut_x2)
-  Utl[2] = ncrit
-  Utl_U1.fill(0, 8, 12)
-  Utl_U2.fill(0, 8, 12)
-  Utl_x1[2] = 0
-  Utl_x2[2] = 0
-  const Utt = Float64Array.from(Ut)
-  const Utt_U1 = Float64Array.from(Ut_U1)
-  const Utt_U2 = Float64Array.from(Ut_U2)
-  const Utt_x1 = Float64Array.from(Ut_x1)
-  const Utt_x2 = Float64Array.from(Ut_x2)
-
-  // parameter structure: build_param(M, 0)
-  const p = copyParam(M.param)
-  p.wake = false
-  p.turb = false
-  p.simi = false
-
-  // set turbulent shear coefficient, sa, in Utt
-  p.turb = true
-  const [cttr, cttr_Ut] = get_cttr(Ut, p)
-  Utt[2] = cttr
-  for (let j = 0; j < 4; j++) {
-    Utt_U1[8 + j] = cttr_Ut[0] * Ut_U1[j] + cttr_Ut[1] * Ut_U1[4 + j] + cttr_Ut[2] * Ut_U1[8 + j] + cttr_Ut[3] * Ut_U1[12 + j]
-    Utt_U2[8 + j] = cttr_Ut[0] * Ut_U2[j] + cttr_Ut[1] * Ut_U2[4 + j] + cttr_Ut[2] * Ut_U2[8 + j] + cttr_Ut[3] * Ut_U2[12 + j]
-  }
-  Utt_x1[2] = dot(cttr_Ut, Ut_x1)
-  Utt_x2[2] = dot(cttr_Ut, Ut_x2)
-
-  // laminar/turbulent residuals and linearizations
-  p.turb = false
-  const [Rl, Rl_U, Rl_x] = residual_station(p, Float64Array.of(x1, xt), stack(U1, Utl), Aux)
-  p.turb = true
-  const [Rt, Rt_U, Rt_x] = residual_station(p, Float64Array.of(xt, x2), stack(Utt, U2), Aux)
-
-  // combined residual and linearization; A_B(r, j) = sum_k A[r, 4+k or k] * B[k, j]
-  const R = V(r => Rl[r] + Rt[r], 3)
-  const mul = (A: Vec, off: number, B: Vec, r: number, j: number) =>
-    A[r * 8 + off] * B[j] + A[r * 8 + off + 1] * B[4 + j] + A[r * 8 + off + 2] * B[8 + j] + A[r * 8 + off + 3] * B[12 + j]
-  const mulv = (A: Vec, off: number, b: Vec, r: number) =>
-    A[r * 8 + off] * b[0] + A[r * 8 + off + 1] * b[1] + A[r * 8 + off + 2] * b[2] + A[r * 8 + off + 3] * b[3]
-  const R_U = new Float64Array(24)
-  const R_x = new Float64Array(6)
-  for (let r = 0; r < 3; r++) {
-    for (let j = 0; j < 4; j++) {
-      R_U[r * 8 + j] = Rl_U[r * 8 + j] + mul(Rl_U, 4, Utl_U1, r, j) + Rl_x[r * 2 + 1] * xt_U1[j] + mul(Rt_U, 0, Utt_U1, r, j) + Rt_x[r * 2] * xt_U1[j]
-      R_U[r * 8 + 4 + j] = mul(Rl_U, 4, Utl_U2, r, j) + Rl_x[r * 2 + 1] * xt_U2[j] + mul(Rt_U, 0, Utt_U2, r, j) + Rt_U[r * 8 + 4 + j] + Rt_x[r * 2] * xt_U2[j]
+  // midpoint skin friction: closure at the averaged state
+  let cfm = 0
+  if (!wake) {
+    kinematics(W, 0.5 * (th1 + th2), 0.5 * (U1[1] + U2[1]), 0.5 * (U1[3] + U2[3]), P)
+    const Hka = pmax(W[HK], 1.05)
+    if (turb) {
+      cf_turb(Hka, W[RET], W[M2], P[GAM], c4)
     }
-    R_x[r * 2] = Rl_x[r * 2] + Rl_x[r * 2 + 1] * xt_x1 + Rt_x[r * 2] * xt_x1 + mulv(Rl_U, 4, Utl_x1, r) + mulv(Rt_U, 0, Utt_x1, r)
-    R_x[r * 2 + 1] = Rt_x[r * 2 + 1] + Rl_x[r * 2 + 1] * xt_x2 + Rt_x[r * 2] * xt_x2 + mulv(Rl_U, 4, Utl_x2, r) + mulv(Rt_U, 0, Utt_x2, r)
+    else {
+      cf_lam(Hka, W[RET], c4)
+      c4[3] = 0
+    }
+    cfm = c4[0]
+    for (let k = 1; k < 5; k++) W[CF + k] = 0.5 * (c4[1] * W[HK + k] + c4[2] * W[RET + k] + c4[3] * W[M2 + k])
   }
-  return [R, R_U, R_x]
-}
+  const xa = 0.5 * (x1 + x2)
+  const ta = 0.5 * (th1 + th2)
+  const cf1 = V1[CF]
+  const cf2 = V2[CF]
+  const r1 = x1 / th1
+  const r2 = x2 / th2
+  const ra = xa / ta
+  const cfx = 0.5 * cfm * ra + 0.25 * (cf1 * r1 + cf2 * r2)
 
-// -------------------------------------------------------------------------------
-// Residual at one non-transition station: [R (3), R_U [3, 8], R_x [3, 2]].
-// Inputs (param, x, Uin, Aux) are not modified.
-export function residual_station(param: Param, x: Vec, Uin: Vec, Aux: Vec): [Vec, Vec, Vec] {
-  // so that we do not overwrite Uin
-  const U = Float64Array.from(Uin)
-
-  // modify ds to take out wake gap (in Aux) for all calculations below
-  U[2] -= Aux[0]
-  U[3] -= Aux[1]
-
-  // states
-  const U1 = col(U, 0)
-  const U2 = col(U, 1)
-  const Um = V(i => 0.5 * (U1[i] + U2[i]))
-  const th = [U[0], U[1]]
-  const ds = [U[2], U[3]]
-  const sa = [U[4], U[5]]
-
-  // speed needs compressibility correction
-  const [uk1, uk1_u] = get_uk(U1[3], param)
-  const [uk2, uk2_u] = get_uk(U2[3], param)
-
-  // log changes
-  let thlog = Math.log(th[1] / th[0])
-  let thlog_U = Float64Array.of(-1 / th[0], 0, 0, 0, 1 / th[1], 0, 0, 0)
-  let uelog = Math.log(uk2 / uk1)
-  let uelog_U = Float64Array.of(0, 0, 0, -uk1_u / uk1, 0, 0, 0, uk2_u / uk2)
-  let xlog = Math.log(x[1] / x[0])
-  let xlog_x = Float64Array.of(-1 / x[0], 1 / x[1])
-  let dx = x[1] - x[0]
-  let dx_x = Float64Array.of(-1, 1)
-
-  // upwinding factor
-  const [upw, upw_U] = get_upw(U1, U2, param)
+  // momentum
+  let b = 2 + ha + hw - ma
+  R[0] = thlog + b * uelog - 0.5 * xlog * cfx
+  const z = -0.5 * xlog
+  for (let k = 0; k < 4; k++) {
+    A1[k] = 0.5 * uelog * (V1[H + k + 1] - V1[M2 + k + 1]) + 0.25 * z * r1 * V1[CF + k + 1]
+    A2[k] = 0.5 * uelog * (V2[H + k + 1] - V2[M2 + k + 1]) + 0.25 * z * r2 * V2[CF + k + 1]
+    if (!wake) {
+      const a = 0.5 * z * ra * W[CF + k + 1]
+      A1[k] += a
+      A2[k] += a
+    }
+  }
+  const c = -0.25 * z * cfm * ra / ta
+  A1[0] += -dd / th1 - 0.25 * z * cf1 * r1 / th1 + c - 0.5 * uelog * hw1 / th1
+  A2[0] += dd / th2 - 0.25 * z * cf2 * r2 / th2 + c - 0.5 * uelog * hw2 / th2
+  A1[3] -= dd * b * V1[UK + 4] / uk1
+  A2[3] += dd * b * V2[UK + 4] / uk2
+  Rx[0] = dd * 0.5 * cfx / x1 + z * 0.25 * (cf1 / th1 + cfm / ta)
+  Rx[1] = -dd * 0.5 * cfx / x2 + z * 0.25 * (cf2 / th2 + cfm / ta)
 
   // shape parameter
-  const [H1, H1_U1] = get_H(U1)
-  const [H2, H2_U2] = get_H(U2)
-  const H = 0.5 * (H1 + H2)
-  const H_U = V(i => 0.5 * (i < 4 ? H1_U1[i] : H2_U2[i - 4]), 8)
-
-  // Hstar = KE shape parameter, averaged
-  const [Hs1, Hs1_U1] = get_Hs(U1, param)
-  const [Hs2, Hs2_U2] = get_Hs(U2, param)
-  const [Hs, Hs_U] = upwind(0.5, 0, Hs1, Hs1_U1, Hs2, Hs2_U2)
-
-  // log change in Hstar
-  let Hslog = Math.log(Hs2 / Hs1)
-  let Hslog_U = V(i => (i < 4 ? -1 / Hs1 * Hs1_U1[i] : 1 / Hs2 * Hs2_U2[i - 4]), 8)
-
-  // similarity station is special: U1 = U2, x1 = x2
-  if (param.simi) {
-    thlog = 0
-    thlog_U = new Float64Array(8)
-    Hslog = 0
-    Hslog_U = new Float64Array(8)
-    uelog = 1
-    uelog_U = new Float64Array(8)
-    xlog = 1
-    xlog_x = Float64Array.of(0, 0)
-    dx = 0.5 * (x[0] + x[1])
-    dx_x = Float64Array.of(0.5, 0.5)
+  const q1 = (0.5 * cf1 - V1[CDI]) * r1
+  const q2 = (0.5 * cf2 - V2[CDI]) * r2
+  const hsa = 0.5 * (Hs1 + Hs2)
+  const hca = 0.5 * (V1[HSS] + V2[HSS])
+  b = 2 * hca / hsa + 1 - ha - hw
+  const q = um * q1 + upw * q2
+  R[1] = hslog + b * uelog + xlog * q
+  {
+    const zu = xlog * (q2 - q1)
+    const zh = -hca * uelog / (hsa * hsa)
+    const zc = uelog / hsa
+    for (let k = 0; k < 4; k++) {
+      A1[4 + k] = (zh - dd / Hs1) * V1[HS + k + 1] + zc * V1[HSS + k + 1] - 0.5 * uelog * V1[H + k + 1]
+        + zu * upw1 * V1[HK + k + 1] + xlog * um * r1 * (0.5 * V1[CF + k + 1] - V1[CDI + k + 1])
+      A2[4 + k] = (zh + dd / Hs2) * V2[HS + k + 1] + zc * V2[HSS + k + 1] - 0.5 * uelog * V2[H + k + 1]
+        + zu * upw2 * V2[HK + k + 1] + xlog * upw * r2 * (0.5 * V2[CF + k + 1] - V2[CDI + k + 1])
+    }
   }
+  A1[4] += -xlog * um * q1 / th1 + 0.5 * uelog * hw1 / th1
+  A2[4] += -xlog * upw * q2 / th2 + 0.5 * uelog * hw2 / th2
+  A1[7] -= dd * b * V1[UK + 4] / uk1
+  A2[7] += dd * b * V2[UK + 4] / uk2
+  Rx[2] = -dd * q / x1 + xlog * um * q1 / x1
+  Rx[3] = dd * q / x2 + xlog * upw * q2 / x2
 
-  // Hw = wake shape parameter
-  const [Hw1, Hw1_U1] = get_Hw(U1, Aux[0])
-  const [Hw2, Hw2_U2] = get_Hw(U2, Aux[1])
-  const Hw = 0.5 * (Hw1 + Hw2)
-  const Hw_U = V(i => 0.5 * (i < 4 ? Hw1_U1[i] : Hw2_U2[i - 4]), 8)
-
-  // set up shear lag or amplification factor equation
-  let Rlag: number
-  let Rlag_U: Vec
-  let Rlag_x: Vec
-  if (param.turb) {
-    // log change of root shear stress coeff
-    const salog = Math.log(sa[1] / sa[0])
-    const salog_U = Float64Array.of(0, 0, -1 / sa[0], 0, 0, 0, 1 / sa[1], 0)
-
-    // BL thickness measure, averaged
-    const [de1, de1_U1] = get_de(U1, param)
-    const [de2, de2_U2] = get_de(U2, param)
-    const [de, de_U] = upwind(0.5, 0, de1, de1_U1, de2, de2_U2)
-
-    // normalized slip velocity, averaged
-    const [Us1, Us1_U1] = get_Us(U1, param)
-    const [Us2, Us2_U2] = get_Us(U2, param)
-    const [Us, Us_U] = upwind(0.5, 0, Us1, Us1_U1, Us2, Us2_U2)
-
-    // Hk, upwinded
-    const [Hk1, Hk1_U1] = get_Hk(U1, param)
-    const [Hk2, Hk2_U2] = get_Hk(U2, param)
-    const [Hk, Hk_U] = upwind(upw, upw_U, Hk1, Hk1_U1, Hk2, Hk2_U2)
-
-    // Re_theta, averaged
-    const [Ret1, Ret1_U1] = get_Ret(U1, param)
-    const [Ret2, Ret2_U2] = get_Ret(U2, param)
-    const [Ret, Ret_U] = upwind(0.5, 0, Ret1, Ret1_U1, Ret2, Ret2_U2)
-
-    // skin friction, upwinded
-    const [cf1, cf1_U1] = get_cf(U1, param)
-    const [cf2, cf2_U2] = get_cf(U2, param)
-    const [cf, cf_U] = upwind(upw, upw_U, cf1, cf1_U1, cf2, cf2_U2)
-
-    // displacement thickness, averaged
-    const dsa = 0.5 * (ds[0] + ds[1])
-    const dsa_U = Float64Array.of(0, 0.5, 0, 0, 0, 0.5, 0, 0)
-
-    // uq = equilibrium 1/ue * due/dx
-    const [uq, uq_U] = get_uq(dsa, dsa_U, cf, cf_U, Hk, Hk_U, Ret, Ret_U, param)
-
-    // cteq = root equilibrium wake layer shear coeficient: (ctau eq)^.5
-    const [cteq1, cteq1_U1] = get_cteq(U1, param)
-    const [cteq2, cteq2_U2] = get_cteq(U2, param)
-    const [cteq, cteq_U] = upwind(upw, upw_U, cteq1, cteq1_U1, cteq2, cteq2_U2)
-
-    // root of shear coefficient (a state), upwinded
-    const e2 = Float64Array.of(0, 0, 1, 0)
-    const [saa, saa_U] = upwind(upw, upw_U, sa[0], e2, sa[1], e2)
-
-    // lag coefficient
-    const Klag = param.SlagK
-    const beta = param.GB
-    const Clag = Klag / beta * 1 / (1 + Us)
-    const Clag_U = V(i => -Clag / (1 + Us) * Us_U[i], 8)
-
-    // extra dissipation in wake
-    const ald = param.wake ? param.Dlr : 1.0
-
-    // shear lag equation
-    Rlag = Clag * (cteq - ald * saa) * dx - 2 * de * salog + 2 * de * (uq * dx - uelog) * param.Cuq
-    Rlag_U = V(i => Clag_U[i] * (cteq - ald * saa) * dx + Clag * (cteq_U[i] - ald * saa_U[i]) * dx
-      - 2 * de_U[i] * salog - 2 * de * salog_U[i]
-      + 2 * de_U[i] * (uq * dx - uelog) * param.Cuq + 2 * de * (uq_U[i] * dx - uelog_U[i]) * param.Cuq, 8)
-    Rlag_x = V(j => Clag * (cteq - ald * saa) * dx_x[j] + 2 * de * uq * dx_x[j], 2)
+  // amplification or shear lag
+  if (simi) {
+    R[2] = U1[2] + U2[2]
+    for (let k = 8; k < 12; k++) {
+      A1[k] = 0
+      A2[k] = 0
+    }
+    A1[10] = 1
+    A2[10] = 1
+    Rx[4] = 0
+    Rx[5] = 0
   }
-  else if (param.simi) {
-    // laminar similarity station: no amplification
-    Rlag = sa[0] + sa[1]
-    Rlag_U = Float64Array.of(0, 0, 1, 0, 0, 0, 1, 0)
-    Rlag_x = Float64Array.of(0, 0)
+  else if (!turb) {
+    amp_rate(Hk1, V1[RET], th1, U1[2], Hk2, V2[RET], th2, U2[2], P, am)
+    const a = am[0]
+    R[2] = U2[2] - U1[2] - a * dx
+    for (let k = 0; k < 4; k++) {
+      A1[8 + k] = -dx * (am[1] * V1[HK + k + 1] + am[2] * V1[RET + k + 1])
+      A2[8 + k] = -dx * (am[5] * V2[HK + k + 1] + am[6] * V2[RET + k + 1])
+    }
+    A1[8] -= dx * am[3]
+    A2[8] -= dx * am[7]
+    A1[10] = -1 - dx * am[4]
+    A2[10] = 1 - dx * am[8]
+    Rx[4] = a
+    Rx[5] = -a
   }
   else {
-    // laminar, amplification factor equation; amplification rate, averaged
-    const [damp1, damp1_U1] = get_damp(U1, param)
-    const [damp2, damp2_U2] = get_damp(U2, param)
-    const [damp, damp_U] = upwind(0.5, 0, damp1, damp1_U1, damp2, damp2_U2)
-    Rlag = sa[1] - sa[0] - damp * dx
-    Rlag_U = V(i => [0, 0, -1, 0, 0, 0, 1, 0][i] - damp_U[i] * dx, 8)
-    Rlag_x = V(j => -damp * dx_x[j], 2)
+    const s1 = U1[2]
+    const s2 = U2[2]
+    const sl = Math.log(s2 / s1)
+    const s = um * s1 + upw * s2
+    const ce1 = V1[CTEQ]
+    const ce2 = V2[CTEQ]
+    const ce = um * ce1 + upw * ce2
+    const cf = um * cf1 + upw * cf2
+    const Hk = um * Hk1 + upw * Hk2
+    const Us = 0.5 * (V1[US] + V2[US])
+    const Ra = 0.5 * (V1[RET] + V2[RET])
+    const de = 0.5 * (V1[DE] + V2[DE])
+    const da = 0.5 * (U1[1] + U2[1])
+    const ald = wake ? P[DLR] : 1
+    let hc = Hk - 1
+    let hc_H = 1
+    let hc_R = 0
+    if (!wake) {
+      hc = Hk - 1 - P[GC] / Ra
+      hc_R = P[GC] / (Ra * Ra)
+      if (hc < 0.01) {
+        hc = 0.01
+        hc_H = 0
+        hc_R = 0
+      }
+    }
+    const f = P[GA] * ald * Hk
+    const hr = hc / f
+    const hr_H = hc_H / f - hr / Hk
+    const hr_R = hc_R / f
+    const gd = 1 / (P[GB] * da)
+    const uq = (0.5 * cf - hr * hr) * gd
+    shear_lag(Hk, P, c4)
+    const Kl = c4[0]
+    const Kl_H = c4[1]
+    const Cl = Kl / P[GB] / (1 + Us)
+    const e = Cl * (ce - ald * s)
+    const t = 2 * de
+    R[2] = e * dx - t * sl + t * P[CUQ] * (uq * dx - uelog)
+    const zq = t * P[CUQ] * dx
+    const zcf = zq * 0.5 * gd
+    const zhk = -2 * zq * hr * hr_H * gd + e * dx * Kl_H / Kl
+    const zr = -zq * hr * hr_R * gd
+    const zd = -0.5 * zq * uq / da
+    const zce = Cl * dx
+    const zs = -zce * ald
+    const zus = -0.5 * e * dx / (1 + Us)
+    const zde = P[CUQ] * (uq * dx - uelog) - sl
+    const zu = zce * (ce2 - ce1) + zs * (s2 - s1) + zcf * (cf2 - cf1) + zhk * (Hk2 - Hk1)
+    for (let k = 0; k < 4; k++) {
+      A1[8 + k] = (zu * upw1 + um * zhk) * V1[HK + k + 1] + zde * V1[DE + k + 1] + zus * V1[US + k + 1]
+        + um * (zce * V1[CTEQ + k + 1] + zcf * V1[CF + k + 1]) + zr * V1[RET + k + 1]
+      A2[8 + k] = (zu * upw2 + upw * zhk) * V2[HK + k + 1] + zde * V2[DE + k + 1] + zus * V2[US + k + 1]
+        + upw * (zce * V2[CTEQ + k + 1] + zcf * V2[CF + k + 1]) + zr * V2[RET + k + 1]
+    }
+    A1[9] += zd
+    A2[9] += zd
+    A1[10] += um * zs + t / s1
+    A2[10] += upw * zs - t / s2
+    A1[11] += t * P[CUQ] * V1[UK + 4] / uk1
+    A2[11] -= t * P[CUQ] * V2[UK + 4] / uk2
+    const ext = e + t * P[CUQ] * uq
+    Rx[4] = ext * dx1
+    Rx[5] = ext * dx2
   }
+}
 
-  // squared mach number, symmetrical average
-  const [Ms1, Ms1_U1] = get_Mach2(U1, param)
-  const [Ms2, Ms2_U2] = get_Mach2(U2, param)
-  const [Ms, Ms_U] = upwind(0.5, 0, Ms1, Ms1_U1, Ms2, Ms2_U2)
+// sqrt(ctau) just after transition from turbulent secondary variables, as [ct, c, f] with
+// ct_U = c * cteq_U + f * Hk_U
+export function ctau_init(V: Float64Array, P: Float64Array, o: Float64Array): void {
+  const a = V[HK] - 1
+  const c = P[CTAUC] * Math.exp(-P[CTAUE] / a)
+  o[0] = c * V[CTEQ]
+  o[1] = c
+  o[2] = c * P[CTAUE] / (a * a) * V[CTEQ]
+}
 
-  // skin friction * x/theta, symmetrical average
-  const [cfxt1, cfxt1_U1, cfxt1_x1] = get_cfxt(U1, x[0], param)
-  const [cfxt2, cfxt2_U2, cfxt2_x2] = get_cfxt(U2, x[1], param)
-  const [cfxtm, cfxtm_Um, cfxtm_xm] = get_cfxt(Um, 0.5 * (x[0] + x[1]), param)
-  const cfxt = 0.25 * cfxt1 + 0.5 * cfxtm + 0.25 * cfxt2
-  const cfxt_U = V(i => 0.25 * (i < 4 ? cfxt1_U1[i] + cfxtm_Um[i] : cfxtm_Um[i - 4] + cfxt2_U2[i - 4]), 8)
-  const cfxt_x = Float64Array.of(0.25 * (cfxt1_x1 + cfxtm_xm), 0.25 * (cfxtm_xm + cfxt2_x2))
+// Solves the implicit amplification equation for n at the end of an interval: [n2, 1 if n reaches ncrit
+// inside the interval]
+export function interval_amp(V1: Float64Array, U1: Float64Array, V2: Float64Array, U2: Float64Array, dx: number, P: Float64Array, o: Float64Array): void {
+  const nc = P[NCRIT]
+  const n1 = U1[2]
+  o[0] = nc
+  o[1] = 1
+  if (n1 >= nc)
+    return
+  amp_rate(V1[HK], V1[RET], U1[0], n1, V2[HK], V2[RET], U2[0], nc, P, am)
+  if (nc - n1 - dx * am[0] <= 0)
+    return
+  let lo = n1
+  let hi = nc
+  let n = n1
+  for (let it = 0; it < 60; it++) {
+    amp_rate(V1[HK], V1[RET], U1[0], n1, V2[HK], V2[RET], U2[0], n, P, am)
+    const f = n - n1 - dx * am[0]
+    const fn = 1 - dx * am[8]
+    if (f > 0)
+      hi = n
+    else
+      lo = n
+    if (Math.abs(f) < 1e-13 * (1 + Math.abs(n)))
+      break
+    let nn = fn !== 0 ? n - f / fn : 0.5 * (lo + hi)
+    if (!(nn >= lo && nn <= hi))
+      nn = 0.5 * (lo + hi)
+    if (hi - lo < 1e-14)
+      break
+    n = nn
+  }
+  o[0] = n
+  o[1] = 0
+}
 
-  // momentum equation
-  const Rmom = thlog + (2 + H + Hw - Ms) * uelog - 0.5 * xlog * cfxt
-  const Rmom_U = V(i => thlog_U[i] + (H_U[i] + Hw_U[i] - Ms_U[i]) * uelog + (2 + H + Hw - Ms) * uelog_U[i] - 0.5 * xlog * cfxt_U[i], 8)
-  const Rmom_x = V(j => -0.5 * xlog_x[j] * cfxt - 0.5 * xlog * cfxt_x[j], 2)
+const Vg = newV()
+const Ug = new Float64Array(4)
 
-  // dissipation function times x/theta: cDi = (2*cD/H*)*x/theta, upwinded
-  const [cDixt1, cDixt1_U1, cDixt1_x1] = get_cDixt(U1, x[0], param)
-  const [cDixt2, cDixt2_U2, cDixt2_x2] = get_cDixt(U2, x[1], param)
-  const [cDixt, cDixt_U] = upwind(upw, upw_U, cDixt1, cDixt1_U1, cDixt2, cDixt2_U2)
-  const cDixt_x = Float64Array.of((1 - upw) * cDixt1_x1, upw * cDixt2_x2)
+// ncrit - n at a fraction w of the interval, and its derivative w.r.t. w
+function amp_gap(w: number, V1: Float64Array, U1: Float64Array, U2: Float64Array, dx: number, P: Float64Array, o: Float64Array): void {
+  const nc = P[NCRIT]
+  for (let k = 0; k < 4; k++) Ug[k] = (1 - w) * U1[k] + w * U2[k]
+  kinematics(Vg, Ug[0], Ug[1], Ug[3], P)
+  amp_rate(V1[HK], V1[RET], U1[0], U1[2], Vg[HK], Vg[RET], Ug[0], nc, P, am)
+  let s = 0
+  for (let k = 0; k < 4; k++) {
+    if (k === 2)
+      continue
+    let g = am[5] * Vg[HK + k + 1] + am[6] * Vg[RET + k + 1]
+    if (k === 0)
+      g += am[7]
+    s += g * (U2[k] - U1[k])
+  }
+  o[0] = nc - U1[2] - w * dx * am[0]
+  o[1] = -dx * am[0] - w * dx * s
+}
 
-  // cf*x/theta, upwinded
-  const [cfxtu, cfxtu_U] = upwind(upw, upw_U, cfxt1, cfxt1_U1, cfxt2, cfxt2_U2)
-  const cfxtu_x = Float64Array.of((1 - upw) * cfxt1_x1, upw * cfxt2_x2)
+// Fraction of the interval at which the amplification first reaches ncrit; -1 if never. With a turbulent
+// downstream state there can be several roots; always taking the first keeps transition continuous.
+export function first_crossing(V1: Float64Array, U1: Float64Array, U2: Float64Array, dx: number, P: Float64Array): number {
+  if (U1[2] >= P[NCRIT])
+    return 0
+  const n = 24
+  let lo = 0
+  let hi = -1
+  for (let i = 1; i <= n; i++) {
+    amp_gap(i / n, V1, U1, U2, dx, P, c4)
+    if (c4[0] <= 0) {
+      hi = i / n
+      break
+    }
+    lo = i / n
+  }
+  if (hi < 0)
+    return -1
+  let w = 0.5 * (lo + hi)
+  for (let it = 0; it < 60; it++) {
+    amp_gap(w, V1, U1, U2, dx, P, c4)
+    const f = c4[0]
+    const fw = c4[1]
+    if (f > 0)
+      lo = w
+    else
+      hi = w
+    if (Math.abs(f) < 1e-14 * P[NCRIT] || hi - lo < 1e-15)
+      break
+    let wn = fw !== 0 ? w - f / fw : 0.5 * (lo + hi)
+    if (!(wn > lo && wn < hi))
+      wn = 0.5 * (lo + hi)
+    w = wn
+  }
+  return w
+}
 
-  // Hss = density shape parameter, averaged
-  const [Hss1, Hss1_U1] = get_Hss(U1, param)
-  const [Hss2, Hss2_U2] = get_Hss(U2, param)
-  const [Hss, Hss_U] = upwind(0.5, 0, Hss1, Hss1_U1, Hss2, Hss2_U2)
+const Vl = newV()
+const Vt = newV()
+const Ut = new Float64Array(4)
+const Utt = new Float64Array(4)
+const Rt = new Float64Array(3)
+const B1 = new Float64Array(12)
+const B2 = new Float64Array(12)
+const Bx = new Float64Array(6)
+const gt = new Float64Array(4)
+const dt = new Float64Array(4)
 
-  const Rshape = Hslog + (2 * Hss / Hs + 1 - H - Hw) * uelog + xlog * (0.5 * cfxtu - cDixt)
-  const Rshape_U = V(i => Hslog_U[i] + (2 * Hss_U[i] / Hs - 2 * Hss / Hs ** 2 * Hs_U[i] - H_U[i] - Hw_U[i]) * uelog
-    + (2 * Hss / Hs + 1 - H - Hw) * uelog_U[i] + xlog * (0.5 * cfxtu_U[i] - cDixt_U[i]), 8)
-  const Rshape_x = V(j => xlog_x[j] * (0.5 * cfxtu - cDixt) + xlog * (0.5 * cfxtu_x[j] - cDixt_x[j]), 2)
+// Equations over the interval that contains transition, with its location xt as an additional unknown.
+//   R [4]: momentum, shape, lag, ncrit - n(xt);  A1 [4 x 4]: d/dU1;  A2 [4 x 5]: d/d(U2, xt);
+//   Rx [4 x 2]: d/d(x1, x2);  V1 laminar, V2 turbulent secondary variables
+// Keeping xt avoids the singularity where the amplification equation alone has a double root in xt.
+export function transition(R: Float64Array, A1: Float64Array, A2: Float64Array, Rx: Float64Array, V1: Float64Array, V2: Float64Array, U1: Float64Array, U2: Float64Array, x1: number, x2: number, xt: number, P: Float64Array): void {
+  const dx = x2 - x1
+  const nc = P[NCRIT]
+  const w = (xt - x1) / dx
+  const v = 1 - w
+  for (let k = 0; k < 4; k++) {
+    Ut[k] = v * U1[k] + w * U2[k]
+    dt[k] = (U2[k] - U1[k]) / dx
+  }
+  Ut[2] = nc
+  dt[2] = 0
+  blvar(Vl, Ut[0], Ut[1], nc, Ut[3], false, false, P)
+  // amplification
+  amp_rate(V1[HK], V1[RET], U1[0], U1[2], Vl[HK], Vl[RET], Ut[0], nc, P, am)
+  const lx = xt - x1
+  const a0 = am[0]
+  R[3] = nc - U1[2] - lx * a0
+  let s = 0
+  for (let k = 0; k < 4; k++) {
+    let h = am[1] * V1[HK + k + 1] + am[2] * V1[RET + k + 1]
+    let g = am[5] * Vl[HK + k + 1] + am[6] * Vl[RET + k + 1]
+    if (k === 0) {
+      h += am[3]
+      g += am[7]
+    }
+    if (k === 2) {
+      h = am[4]
+      g = 0
+    }
+    A1[12 + k] = -lx * (h + v * g)
+    A2[15 + k] = -lx * w * g
+    s += g * dt[k]
+  }
+  A1[14] -= 1
+  A2[19] = -a0 - lx * s
+  Rx[6] = a0 + lx * s * v
+  Rx[7] = lx * s * w
+  // laminar part (momentum, shape)
+  bldif(R, A1, B2, Rx, V1, Vl, U1, Ut, x1, xt, 0, 0, false, false, false, P)
+  for (let i = 0; i < 2; i++) {
+    let a = 0
+    for (let m = 0; m < 4; m++) {
+      if (m === 2)
+        continue
+      const q = B2[4 * i + m]
+      a += q * dt[m]
+      A1[4 * i + m] += v * q
+      A2[5 * i + m] = w * q
+    }
+    A2[5 * i + 2] = 0
+    A2[5 * i + 4] = Rx[2 * i + 1] + a
+    Rx[2 * i] -= v * a
+    Rx[2 * i + 1] = -w * a
+  }
+  R[2] = 0
+  for (let j = 0; j < 4; j++) A1[8 + j] = 0
+  for (let j = 0; j < 5; j++) A2[10 + j] = 0
+  Rx[4] = 0
+  Rx[5] = 0
+  // turbulent part
+  for (let k = 0; k < 4; k++) Utt[k] = Ut[k]
+  blvar(Vt, Ut[0], Ut[1], 0.03, Ut[3], true, false, P)
+  ctau_init(Vt, P, c4)
+  const ct = c4[0]
+  const c = c4[1]
+  const f = c4[2]
+  Utt[2] = ct
+  blvar(Vt, Ut[0], Ut[1], ct, Ut[3], true, false, P)
+  for (let m = 0; m < 4; m++) gt[m] = c * Vt[CTEQ + m + 1] + f * Vt[HK + m + 1]
+  bldif(Rt, B1, B2, Bx, Vt, V2, Utt, U2, xt, x2, 0, 0, true, false, false, P)
+  for (let i = 0; i < 3; i++) {
+    R[i] += Rt[i]
+    let a = 0
+    for (let m = 0; m < 4; m++) {
+      A2[5 * i + m] += B2[4 * i + m]
+      if (m === 2)
+        continue
+      const q = B1[4 * i + m] + B1[4 * i + 2] * gt[m]
+      a += q * dt[m]
+      A1[4 * i + m] += v * q
+      A2[5 * i + m] += w * q
+    }
+    A2[5 * i + 4] += Bx[2 * i] + a
+    Rx[2 * i] -= v * a
+    Rx[2 * i + 1] += Bx[2 * i + 1] - w * a
+  }
+}
 
-  // put everything together
-  const R_U = new Float64Array(24)
-  R_U.set(Rmom_U, 0)
-  R_U.set(Rshape_U, 8)
-  R_U.set(Rlag_U, 16)
-  const R_x = Float64Array.of(Rmom_x[0], Rmom_x[1], Rshape_x[0], Rshape_x[1], Rlag_x[0], Rlag_x[1])
-  return [Float64Array.of(Rmom, Rshape, Rlag), R_U, R_x]
+// ============ SMALL LINEAR ALGEBRA ==============
+
+// Solves A x = b in place (row equilibration, partial pivoting); A has row length ld. False if singular
+export function gauss(A: Float64Array, b: Float64Array, n: number, ld: number): boolean {
+  for (let i = 0; i < n; i++) {
+    let s = 0
+    for (let j = 0; j < n; j++) s = pmax(s, Math.abs(A[i * ld + j]))
+    if (!(s > 0))
+      return false
+    s = 1 / s
+    for (let j = 0; j < n; j++) A[i * ld + j] *= s
+    b[i] *= s
+  }
+  for (let k = 0; k < n; k++) {
+    let p = k
+    for (let i = k + 1; i < n; i++) {
+      if (Math.abs(A[i * ld + k]) > Math.abs(A[p * ld + k]))
+        p = i
+    }
+    if (!(Math.abs(A[p * ld + k]) > 1e-300))
+      return false
+    if (p !== k) {
+      for (let j = 0; j < n; j++) {
+        const t = A[p * ld + j]
+        A[p * ld + j] = A[k * ld + j]
+        A[k * ld + j] = t
+      }
+      const t = b[p]
+      b[p] = b[k]
+      b[k] = t
+    }
+    for (let i = k + 1; i < n; i++) {
+      const f = A[i * ld + k] / A[k * ld + k]
+      for (let j = k; j < n; j++) A[i * ld + j] -= f * A[k * ld + j]
+      b[i] -= f * b[k]
+    }
+  }
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = i + 1; j < n; j++) b[i] -= A[i * ld + j] * b[j]
+    b[i] /= A[i * ld + i]
+  }
+  return true
+}
+
+export const TLD = 14 // row length of T in free_elim
+
+// Gauss-Jordan with complete pivoting on the m equations, n unknowns system [A | I_m] stored in T.
+// On return row r gives unknown piv[r]: x[piv[r]] = sum_k T[r, n+k] rhs[k] - sum_free T[r, j] x[j].
+// The unknowns left free (used = 0) are the ones that keep the pivots largest, so the elimination does
+// not break down at separation, where ue cannot be prescribed. False if singular.
+export function free_elim(T: Float64Array, m: number, n: number, scale: Float64Array, piv: Int32Array, used: Uint8Array): boolean {
+  for (let i = 0; i < m; i++) {
+    let s = 0
+    for (let j = 0; j < n; j++) s = pmax(s, Math.abs(T[i * TLD + j]) * scale[j])
+    s = s > 0 ? 1 / s : 1
+    for (let j = 0; j < n; j++) T[i * TLD + j] *= s
+    for (let j = 0; j < m; j++) T[i * TLD + n + j] = j === i ? s : 0
+  }
+  for (let j = 0; j < n; j++) used[j] = 0
+  for (let r = 0; r < m; r++) {
+    let best = -1
+    let pi = -1
+    let pj = -1
+    for (let i = r; i < m; i++) {
+      for (let j = 0; j < n; j++) {
+        if (!used[j]) {
+          const v = Math.abs(T[i * TLD + j]) * scale[j]
+          if (v > best) {
+            best = v
+            pi = i
+            pj = j
+          }
+        }
+      }
+    }
+    if (!(best > 1e-300))
+      return false
+    if (pi !== r) {
+      for (let j = 0; j < n + m; j++) {
+        const t = T[pi * TLD + j]
+        T[pi * TLD + j] = T[r * TLD + j]
+        T[r * TLD + j] = t
+      }
+    }
+    used[pj] = 1
+    piv[r] = pj
+    const f = 1 / T[r * TLD + pj]
+    for (let j = 0; j < n + m; j++) T[r * TLD + j] *= f
+    for (let i = 0; i < m; i++) {
+      const g = T[i * TLD + pj]
+      if (i !== r && g !== 0)
+        for (let j = 0; j < n + m; j++) T[i * TLD + j] -= g * T[r * TLD + j]
+    }
+  }
+  return true
 }

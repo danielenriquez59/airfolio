@@ -97,8 +97,8 @@ const getChartOptions = (
     tooltip: {
       ...themedTooltip,
       enabled: enableTooltips,
-      // Same index in different series is a different CL, so pick the nearest point instead
-      mode: x === 'CL' ? 'nearest' as const : 'index' as const,
+      // Series can have different angles, so the same index is not the same x: pick the nearest points
+      mode: 'nearest' as const,
       intersect: false,
       callbacks: x === 'CL'
         ? {

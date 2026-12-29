@@ -1,4 +1,4 @@
-// Numerics for the mfoil port: dense LU (np.linalg.solve / spsolve) and
+// Numerics for the solver port: dense LU (scipy lu_factor / np.linalg.solve) and
 // not-a-knot cubic splines (scipy CubicSpline / interp1d 'cubic').
 // Vectors are Float64Array; matrices are flat row-major Float64Array.
 
@@ -8,48 +8,87 @@ export interface LU {
   piv: Int32Array // piv[k] = original row now at position k
 }
 
-// Factor the n x n row-major matrix A with partial pivoting. A is not modified.
+// Hot loop of the LU and of the matrix product in eliminate: a -= l . (u0..u3) and b -= m . (u0..u3) over
+// columns s..e-1. Two rows at a time share the loads of u, about 1.6 times faster than one by one.
+export function subtractRows(a: Float64Array, b: Float64Array, u0: Float64Array, u1: Float64Array, u2: Float64Array, u3: Float64Array, l0: number, l1: number, l2: number, l3: number, m0: number, m1: number, m2: number, m3: number, s: number, e: number): void {
+  for (let j = s; j < e; j++) {
+    const x0 = u0[j]
+    const x1 = u1[j]
+    const x2 = u2[j]
+    const x3 = u3[j]
+    a[j] -= l0 * x0 + l1 * x1 + l2 * x2 + l3 * x3
+    b[j] -= m0 * x0 + m1 * x1 + m2 * x2 + m3 * x3
+  }
+}
+
+// Factor the n x n row-major matrix a in place with partial pivoting; false if singular or not finite.
+// Four pivot columns at a time: the trailing update does one pass over memory instead of four.
+export function luFactorInPlace(a: Float64Array, n: number, piv: Int32Array): boolean {
+  const spare = new Float64Array(n) // stands in for the second row of an odd count
+  for (let i = 0; i < n; i++) piv[i] = i
+  for (let k0 = 0; k0 < n; k0 += 4) {
+    const k1 = Math.min(k0 + 4, n)
+    for (let k = k0; k < k1; k++) {
+      let p = k
+      let amax = Math.abs(a[k * n + k])
+      for (let i = k + 1; i < n; i++) {
+        const v = Math.abs(a[i * n + k])
+        if (v > amax) {
+          amax = v
+          p = i
+        }
+      }
+      if (!(amax > 0 && amax < Infinity))
+        return false
+      if (p !== k) {
+        const rk = k * n
+        const rp = p * n
+        for (let j = 0; j < n; j++) {
+          const t = a[rk + j]
+          a[rk + j] = a[rp + j]
+          a[rp + j] = t
+        }
+        const t = piv[k]
+        piv[k] = piv[p]
+        piv[p] = t
+      }
+      const d = a[k * n + k]
+      for (let i = k + 1; i < n; i++) {
+        const ri = i * n
+        const l = (a[ri + k] /= d)
+        for (let j = k + 1; j < k1; j++) a[ri + j] -= l * a[k * n + j]
+      }
+    }
+    for (let k = k0 + 1; k < k1; k++) {
+      for (let m = k0; m < k; m++) {
+        const l = a[k * n + m]
+        for (let j = k1; j < n; j++) a[k * n + j] -= l * a[m * n + j]
+      }
+    }
+    if (k1 === n)
+      break
+    const u0 = a.subarray(k0 * n, k0 * n + n)
+    const u1 = a.subarray((k0 + 1) * n, (k0 + 2) * n)
+    const u2 = a.subarray((k0 + 2) * n, (k0 + 3) * n)
+    const u3 = a.subarray((k0 + 3) * n, (k0 + 4) * n)
+    for (let i = k1; i < n; i += 2) {
+      const ai = a.subarray(i * n, i * n + n)
+      const bi = i + 1 < n ? a.subarray((i + 1) * n, (i + 2) * n) : spare
+      subtractRows(ai, bi, u0, u1, u2, u3, ai[k0], ai[k0 + 1], ai[k0 + 2], ai[k0 + 3], bi[k0], bi[k0 + 1], bi[k0 + 2], bi[k0 + 3], k1, n)
+    }
+  }
+  return true
+}
+
+// Factor the n x n row-major matrix A. A is not modified.
 export function luFactor(A: Float64Array, n: number): LU {
   if (A.length !== n * n)
     throw new Error('luFactor: A must have n*n entries')
-  const a = Float64Array.from(A)
+  const lu = Float64Array.from(A)
   const piv = new Int32Array(n)
-  for (let i = 0; i < n; i++) piv[i] = i
-  for (let k = 0; k < n; k++) {
-    let p = k
-    let amax = Math.abs(a[k * n + k])
-    for (let i = k + 1; i < n; i++) {
-      const v = Math.abs(a[i * n + k])
-      if (v > amax) {
-        amax = v
-        p = i
-      }
-    }
-    if (amax === 0)
-      throw new Error('luFactor: singular matrix')
-    if (p !== k) {
-      const rk = k * n
-      const rp = p * n
-      for (let j = 0; j < n; j++) {
-        const t = a[rk + j]
-        a[rk + j] = a[rp + j]
-        a[rp + j] = t
-      }
-      const t = piv[k]
-      piv[k] = piv[p]
-      piv[p] = t
-    }
-    const ak = a.subarray(k * n, k * n + n)
-    const d = ak[k]
-    for (let i = k + 1; i < n; i++) {
-      const ai = a.subarray(i * n, i * n + n) // row views keep the inner loop bounds-check friendly
-      const l = (ai[k] /= d)
-      if (l === 0)
-        continue
-      for (let j = k + 1; j < n; j++) ai[j] -= l * ak[j]
-    }
-  }
-  return { n, lu: a, piv }
+  if (!luFactorInPlace(lu, n, piv))
+    throw new Error('luFactor: singular matrix')
+  return { n, lu, piv }
 }
 
 // Solve A X = B using a factorization from luFactor. B is n x nrhs row-major

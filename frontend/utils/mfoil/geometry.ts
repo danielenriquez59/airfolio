@@ -1,9 +1,11 @@
-// TypeScript port of the geometry, paneling and panel-influence functions of mfoil.py
-// (references/mfoil/mfoil.py; the references folder is git-ignored, not part of the repository), function by function with the Python names and order.
+// Geometry and paneling functions of nfoil.py (references/nfoil/nfoil.py 2.0.0; the references folder is
+// git-ignored, not part of the repository), with the Python names. The other files here port the rest of
+// nfoil.py under this same licence:
 //
-// mfoil.py: class and methods for subsonic airfoil analysis (v 2023-06-28)
+// nfoil.py: a Numba-accelerated class and methods for subsonic airfoil analysis
 //
-// Copyright (C) 2023 Krzysztof J. Fidkowski
+// Original work Copyright (C) 2023 Krzysztof J. Fidkowski
+// Modified work Copyright (C) 2026 Cayetano Martínez-Muriel
 //
 // Permission is hereby granted, free of charge, to any person
 // obtaining a copy of this software and associated documentation files
@@ -25,8 +27,7 @@
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// Array conventions: see types.ts. A panel Xj (Python X[:, [j, k]], shape [2, 2]) is a
-// Float64Array(4) = [x1, x2, z1, z2]; build one with cols().
+// Array conventions: see types.ts.
 
 import type { Mfoil, Panel } from './types.ts'
 import { newMfoilState } from './types.ts'
@@ -43,17 +44,6 @@ export function cosd(alpha: number): number {
   return Math.cos(alpha * Math.PI / 180)
 }
 
-export function dist(a: number, b: number): number {
-  return Math.sqrt(a * a + b * b)
-}
-
-export const atan2 = Math.atan2
-
-// X[:, [j, k]] of a [2, n] array X, as a [2, 2] row-major copy
-export function cols(X: Float64Array, n: number, j: number, k: number): Float64Array {
-  return Float64Array.of(X[j], X[k], X[n + j], X[n + k])
-}
-
 // np.linspace(a, b, num): i*step + a, last point exactly b
 export function linspace(a: number, b: number, num: number): Float64Array {
   const y = new Float64Array(num)
@@ -63,8 +53,8 @@ export function linspace(a: number, b: number, num: number): Float64Array {
   return y
 }
 
-// ============ INVISCID-PANEL HELPERS ==============
-
+// Trailing-edge information [t, hTE, dtdx, tcp, tdp]: bisector, gap, thickness slope, and |t x p|, t . p for
+// the unit vector p along the TE panel (they set its source and vortex strengths)
 export function TE_info(X: Float64Array): [Float64Array, number, number, number, number] {
   const n = X.length / 2
   let t1 = Float64Array.of(X[0] - X[1], X[n] - X[n + 1]) // lower tangent vector
@@ -77,144 +67,12 @@ export function TE_info(X: Float64Array): [Float64Array, number, number, number,
   const hTE = -s[0] * t[1] + s[1] * t[0] // TE gap
   const dtdx = t1[0] * t2[1] - t2[0] * t1[1] // sin(theta between t1,t2) approx dt/dx
   const ns = norm2(s)
+  if (ns < 1e-15)
+    return [t, hTE, dtdx, 0, 1] // zero gap: panel direction taken normal to the bisector
   const p = Float64Array.of(s[0] / ns, s[1] / ns) // unit vector along TE panel
   const tcp = Math.abs(t[0] * p[1] - t[1] * p[0])
   const tdp = t[0] * p[0] + t[1] * p[1]
   return [t, hTE, dtdx, tcp, tdp]
-}
-
-// returns [t, n, x, z, d, r1, r2, theta1, theta2]
-export function panel_info(Xj: Float64Array, xi: ArrayLike<number>): [Float64Array, Float64Array, number, number, number, number, number, number, number] {
-  const xj1 = Xj[0]
-  const zj1 = Xj[2]
-  const xj2 = Xj[1]
-  const zj2 = Xj[3]
-  const t = Float64Array.of(xj2 - xj1, zj2 - zj1)
-  const nt = norm2(t)
-  t[0] /= nt
-  t[1] /= nt
-  const n = Float64Array.of(-t[1], t[0])
-  const xz0 = xi[0] - xj1
-  const xz1 = xi[1] - zj1
-  const x = xz0 * t[0] + xz1 * t[1]
-  const z = xz0 * n[0] + xz1 * n[1]
-  const d = dist(xj2 - xj1, zj2 - zj1)
-  const r1 = dist(x, z)
-  const r2 = dist(x - d, z)
-  const theta1 = atan2(z, x)
-  const theta2 = atan2(z, x - d)
-  return [t, n, x, z, d, r1, r2, theta1, theta2]
-}
-
-// shortcut: the vdir and onmid=True options are dropped; the solve path only calls (vdir=None, onmid=False)
-export function panel_linvortex_velocity(Xj: Float64Array, xi: ArrayLike<number>): [Float64Array, Float64Array] {
-  const [t, n, x, z, d, r1, r2, theta1, theta2] = panel_info(Xj, xi)
-  let temp1 = (theta2 - theta1) / (2 * Math.PI)
-  let temp2 = (2 * z * Math.log(r1 / r2) - 2 * x * (theta2 - theta1)) / (4 * Math.PI * d)
-  const ug1 = temp1 + temp2
-  const ug2 = -temp2
-  temp1 = Math.log(r2 / r1) / (2 * Math.PI)
-  temp2 = (x * Math.log(r1 / r2) - d + z * (theta2 - theta1)) / (2 * Math.PI * d)
-  const wg1 = temp1 + temp2
-  const wg2 = -temp2
-  const a = Float64Array.of(ug1 * t[0] + wg1 * n[0], ug1 * t[1] + wg1 * n[1])
-  const b = Float64Array.of(ug2 * t[0] + wg2 * n[0], ug2 * t[1] + wg2 * n[1])
-  return [a, b]
-}
-
-export function panel_linvortex_stream(Xj: Float64Array, xi: ArrayLike<number>): [number, number] {
-  const [, , x, z, d, r1, r2, theta1, theta2] = panel_info(Xj, xi)
-  const ep = 1e-9
-  const logr1 = r1 < ep ? 0 : Math.log(r1)
-  const logr2 = r2 < ep ? 0 : Math.log(r2)
-  const P1 = (0.5 / Math.PI) * (z * (theta2 - theta1) - d + x * logr1 - (x - d) * logr2)
-  const P2 = x * P1 + (0.5 / Math.PI) * (0.5 * r2 ** 2 * logr2 - 0.5 * r1 ** 2 * logr1 - r2 ** 2 / 4 + r1 ** 2 / 4)
-  return [P1 - P2 / d, P2 / d]
-}
-
-export function panel_constsource_velocity(Xj: Float64Array, xi: ArrayLike<number>, vdir: null): Float64Array
-export function panel_constsource_velocity(Xj: Float64Array, xi: ArrayLike<number>, vdir: ArrayLike<number>): number
-export function panel_constsource_velocity(Xj: Float64Array, xi: ArrayLike<number>, vdir: ArrayLike<number> | null): Float64Array | number {
-  const [t, n, , , , r1, r2, th1, th2] = panel_info(Xj, xi)
-  let theta1 = th1
-  let theta2 = th2
-  const ep = 1e-9
-  let logr1 = 0
-  if (r1 < ep) {
-    theta1 = Math.PI
-    theta2 = Math.PI
-  }
-  else { logr1 = Math.log(r1) }
-  let logr2 = 0
-  if (r2 < ep) {
-    theta1 = 0
-    theta2 = 0
-  }
-  else { logr2 = Math.log(r2) }
-  const u = (0.5 / Math.PI) * (logr1 - logr2)
-  const w = (0.5 / Math.PI) * (theta2 - theta1)
-  const a = Float64Array.of(u * t[0] + w * n[0], u * t[1] + w * n[1])
-  return vdir !== null ? a[0] * vdir[0] + a[1] * vdir[1] : a
-}
-
-export function panel_constsource_stream(Xj: Float64Array, xi: ArrayLike<number>): number {
-  const [, , x, z, d, r1, r2, th1, th2] = panel_info(Xj, xi)
-  let theta1 = th1
-  let theta2 = th2
-  const ep = 1e-9
-  let logr1 = 0
-  if (r1 < ep) {
-    theta1 = Math.PI
-    theta2 = Math.PI
-  }
-  else { logr1 = Math.log(r1) }
-  let logr2 = 0
-  if (r2 < ep) {
-    theta1 = 0
-    theta2 = 0
-  }
-  else { logr2 = Math.log(r2) }
-  const P = (x * (theta1 - theta2) + d * theta2 + z * logr1 - z * logr2) / (2 * Math.PI)
-  const dP = d // delta psi
-  return (theta1 + theta2) > Math.PI ? P - 0.25 * dP : P + 0.75 * dP
-}
-
-// shortcut: vdir=None is dropped; the solve path always passes a direction
-export function panel_linsource_velocity(Xj: Float64Array, xi: ArrayLike<number>, vdir: ArrayLike<number>): [number, number] {
-  const [t, n, x, z, d, r1, r2, theta1, theta2] = panel_info(Xj, xi)
-  let temp1 = Math.log(r1 / r2) / (2 * Math.PI)
-  let temp2 = (x * Math.log(r1 / r2) - d + z * (theta2 - theta1)) / (2 * Math.PI * d)
-  const ug1 = temp1 - temp2
-  const ug2 = temp2
-  temp1 = (theta2 - theta1) / (2 * Math.PI)
-  temp2 = (-z * Math.log(r1 / r2) + x * (theta2 - theta1)) / (2 * Math.PI * d)
-  const wg1 = temp1 - temp2
-  const wg2 = temp2
-  const a = Float64Array.of(ug1 * t[0] + wg1 * n[0], ug1 * t[1] + wg1 * n[1])
-  const b = Float64Array.of(ug2 * t[0] + wg2 * n[0], ug2 * t[1] + wg2 * n[1])
-  return [a[0] * vdir[0] + a[1] * vdir[1], b[0] * vdir[0] + b[1] * vdir[1]]
-}
-
-export function panel_linsource_stream(Xj: Float64Array, xi: ArrayLike<number>): [number, number] {
-  const [, , x, z, d, r1, r2, th1, th2] = panel_info(Xj, xi)
-  let theta1 = th1 < 0 ? th1 + 2 * Math.PI : th1 // branch cut at theta = 0
-  let theta2 = th2 < 0 ? th2 + 2 * Math.PI : th2
-  const ep = 1e-9
-  let logr1 = 0
-  if (r1 < ep) {
-    theta1 = Math.PI
-    theta2 = Math.PI
-  }
-  else { logr1 = Math.log(r1) }
-  let logr2 = 0
-  if (r2 < ep) {
-    theta1 = 0
-    theta2 = 0
-  }
-  else { logr2 = Math.log(r2) }
-  const P1 = (0.5 / Math.PI) * (x * (theta1 - theta2) + theta2 * d + z * logr1 - z * logr2)
-  const P2 = x * P1 + (0.5 / Math.PI) * (0.5 * r2 ** 2 * theta2 - 0.5 * r1 ** 2 * theta1 - 0.5 * z * d)
-  return [P1 - P2 / d, P2 / d]
 }
 
 // ============ GEOMETRY ==============
@@ -242,7 +100,35 @@ export function space_geom(dx0: number, L: number, Np: number): Float64Array {
   return x
 }
 
-// X: [2, n] point loop (x row, then z row); copied, flipped to CCW if needed
+// Number of points at the start of the loop that lie on a blunt trailing-edge base; at(i) is point i
+function corner(at: (i: number) => [number, number], n: number, xte: number, c: number): number {
+  let k = 0
+  while (k < Math.floor(n / 4) && at(k)[0] > xte - 0.02 * c) {
+    const [x0, z0] = at(k)
+    const [x1, z1] = at(k + 1)
+    if (Math.abs(z1 - z0) <= 2 * Math.abs(x1 - x0))
+      break // no longer on the base
+    k++
+  }
+  return k
+}
+
+// Removes points on a blunt trailing-edge base from a [2, n] loop: the solver models the base with a
+// panel, so the contour must start and end at the corners
+export function open_base(X: Float64Array): Float64Array {
+  const n = X.length / 2
+  const xs = X.subarray(0, n)
+  const xte = Math.max(...xs)
+  const c = xte - Math.min(...xs)
+  const i = corner(k => [X[k], X[n + k]], n, xte, c)
+  const j = n - corner(k => [X[n - 1 - k], X[2 * n - 1 - k]], n, xte, c)
+  if ((i > 0 || j < n) && Math.hypot(X[j - 1] - X[i], X[n + j - 1] - X[n + i]) > 1e-3 * c)
+    return Float64Array.from([...X.subarray(i, j), ...X.subarray(n + i, n + j)])
+  return X
+}
+
+// X: [2, n] point loop (x row, then z row); copied, and flipped if needed so that it runs from the lower to
+// the upper trailing edge
 export function set_coords(M: Mfoil, X: Float64Array): void {
   const n = X.length / 2
   let A = 0
@@ -253,27 +139,21 @@ export function set_coords(M: Mfoil, X: Float64Array): void {
     Xc[i] = X[k]
     Xc[n + i] = X[n + k]
   }
-  const xs = Xc.subarray(0, n)
-  const chord = Math.max(...xs) - Math.min(...xs)
-  // closed (or crossed) TE: open it to a 1e-4*chord gap with thickness added linearly in x from the LE,
-  // as XFOIL's TGAP; mfoil's no-gap TE path does not converge when coupled (see mfoil.py set_coords)
-  const dz = 1e-4 * chord - (Xc[2 * n - 1] - Xc[n]) // gap deficit; points run lower TE -> LE -> upper TE
-  if (dz > 0) {
+  const Xp = M.geom.xpoint = open_base(Xc)
+  const m = M.geom.npoint = Xp.length / 2
+  const xs = Xp.subarray(0, m)
+  const chord = M.geom.chord = Math.max(...xs) - Math.min(...xs)
+  // not in nfoil.py, which fails on these: a crossed or almost closed TE is opened to a 1e-4 chord gap, with
+  // thickness added linearly in x from the LE. An exactly closed one is solved as a sharp TE.
+  const gap = Xp[2 * m - 1] - Xp[m]
+  if (gap < 1e-7 * chord && Math.abs(gap) > 1e-11 * chord) {
     const ile = xs.indexOf(Math.min(...xs))
-    for (let i = 0; i < n; i++) {
-      const f = 0.5 * dz * (Xc[i] - Xc[ile]) / chord
-      if (i < ile)
-        Xc[n + i] -= f
-      else if (i > ile)
-        Xc[n + i] += f
-    }
+    for (let i = 0; i < m; i++)
+      Xp[m + i] += Math.sign(i - ile) * 0.5 * (1e-4 * chord - gap) * (Xp[i] - Xp[ile]) / chord
   }
-  M.geom.npoint = n
-  M.geom.xpoint = Xc
-  M.geom.chord = chord
 }
 
-// shortcut: the stgt (target s values) option is dropped; mfoil() always passes None
+// shortcut: the stgt (target s values) option is dropped; nfoil() always passes None
 export function spline_curvature(Xin: Float64Array, N: number, Ufac: number, TEfac: number): [Float64Array, Float64Array, Float64Array] {
   const xs = Xin.subarray(0, Xin.length / 2)
   const xmin = Math.min(...xs)
@@ -327,7 +207,7 @@ export function spline2d(X: Float64Array): PP2 {
   const z = X.subarray(N)
   const S = new Float64Array(N)
   const Snew = new Float64Array(N)
-  for (let i = 1; i < N; i++) S[i] = S[i - 1] + dist(X[i] - X[i - 1], X[N + i] - X[N + i - 1])
+  for (let i = 1; i < N; i++) S[i] = S[i - 1] + Math.hypot(X[i] - X[i - 1], X[N + i] - X[N + i - 1])
   let PPX = cubicSpline(S, x)
   let PPY = cubicSpline(S, z)
 
@@ -335,7 +215,7 @@ export function spline2d(X: Float64Array): PP2 {
   const [xq, wq] = quadseg()
   const m = N - 1
   for (let ipass = 0; ipass < 10; ipass++) {
-    Snew[0] = S[0]
+    let change = 0
     for (let i = 0; i < N - 1; i++) {
       const ds = S[i + 1] - S[i]
       let sint = 0
@@ -346,10 +226,13 @@ export function spline2d(X: Float64Array): PP2 {
         sint += wq[q] * Math.sqrt(xsv * xsv + ysv * ysv)
       }
       Snew[i + 1] = Snew[i] + sint * ds
+      change = Math.max(change, Math.abs(sint * ds - ds))
     }
     S.set(Snew)
     PPX = cubicSpline(S, x)
     PPY = cubicSpline(S, z)
+    if (change < 1e-13 * S[m])
+      break
   }
   return { X: PPX, Y: PPY }
 }
@@ -387,7 +270,7 @@ export function make_panels(M: Mfoil, npanel: number): void {
   foil.N = foil.s.length
 }
 
-// mfoil(coords=X, npanel=npanel): X is the [2, n] point loop, flat row-major
+// nfoil(coords=X, npanel=npanel): X is the [2, n] point loop, flat row-major
 export function newMfoil(coords: Float64Array, npanel = 199): Mfoil {
   const M = newMfoilState()
   set_coords(M, coords)
