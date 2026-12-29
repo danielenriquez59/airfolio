@@ -20,10 +20,10 @@ definePageMeta({
 })
 
 useSeoMeta({
-  title: 'Numerical Analysis 2D - Airfoil Polars with mfoil',
-  description: 'Run a viscous airfoil polar with mfoil, an XFOIL-style panel and boundary-layer solver, directly in your browser. Live polars, pressure and boundary-layer distributions.',
-  ogTitle: 'Numerical Analysis 2D - Airfoil Polars with mfoil',
-  ogDescription: 'Viscous airfoil polars with mfoil, computed in the browser.',
+  title: 'Numerical Analysis 2D - Airfoil Polars with NFoil',
+  description: 'Run viscous airfoil polars in your browser with NFoil, an XFOIL-style solver based on mfoil. Live polars, pressure and boundary-layer distributions.',
+  ogTitle: 'Numerical Analysis 2D - Airfoil Polars with NFoil',
+  ogDescription: 'Viscous airfoil polars with NFoil, an XFOIL-style solver based on mfoil, computed in the browser.',
   ogType: 'website',
   twitterCard: 'summary_large_image',
 })
@@ -725,43 +725,43 @@ function downloadCSV() {
                 <span :class="caps(s)">{{ label(s) }}</span>
               </button>
             </div>
-            <div class="max-h-[28rem] overflow-auto">
-              <table class="min-w-full text-sm">
-                <thead class="sticky top-0 z-10 bg-gray-50">
-                  <tr class="border-b border-gray-200">
-                    <th scope="col" class="data-label whitespace-nowrap px-3 py-2 text-left">
-                      Airfoil
-                    </th>
-                    <th v-for="h in ['Alpha (deg)', 'CL', 'CD', 'CDp', 'CDf', 'CM', 'L/D', 'xtr upper', 'xtr lower']" :key="h" scope="col" class="data-label whitespace-nowrap px-3 py-2 text-right">
-                      {{ h }}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-gray-100 bg-white">
-                  <tr
-                    v-for="{ s, p } in tableRows"
-                    :key="`${s.id}-${p.alpha}`"
-                    class="cursor-pointer hover:bg-gray-50"
-                    :class="[p.converged ? 'text-gray-700' : 'bg-warning-50 text-gray-400', p.alpha === selectedAlpha && 'font-semibold']"
-                    :title="p.reason ? `Not converged: ${p.reason}` : undefined"
-                    @click="showAngle(p.alpha)"
-                  >
-                    <td class="whitespace-nowrap px-3 py-1.5">
-                      <span class="inline-flex items-center gap-1.5">
-                        <span class="h-2.5 w-2.5 shrink-0 rounded-sm" :style="{ backgroundColor: color(s) }" aria-hidden="true" />
-                        <span :class="caps(s)">{{ label(s) }}</span>
-                      </span>
-                    </td>
-                    <td class="num whitespace-nowrap px-3 py-1.5 text-right">
-                      <Icon v-if="!p.converged" name="heroicons:exclamation-triangle" class="mr-1 h-3.5 w-3.5 text-warning-600" aria-label="Not converged" />
-                      {{ p.alpha }}
-                    </td>
-                    <td v-for="([v, d], j) in ([[p.cl, 4], [p.cd, 5], [p.cdp, 5], [p.cdf, 5], [p.cm, 4], [ld(p), 1], [p.xtrUpper, 3], [p.xtrLower, 3]] as const)" :key="j" class="num px-3 py-1.5 text-right">
-                      {{ fmt(p.converged ? v : NaN, d) }}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+            <div class="divide-y divide-gray-200">
+              <details v-for="s in tableSlots" :key="s.id" open class="group">
+                <summary class="flex cursor-pointer list-none items-center gap-1.5 px-3 py-2.5 text-sm font-medium text-gray-900 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary-500 [&::-webkit-details-marker]:hidden">
+                  <span class="h-2.5 w-2.5 shrink-0 rounded-sm" :style="{ backgroundColor: color(s) }" aria-hidden="true" />
+                  <span class="min-w-0 truncate" :class="caps(s)">{{ label(s) }}</span>
+                  <Icon name="heroicons:chevron-down" class="ml-auto h-5 w-5 shrink-0 text-gray-400 transition-transform group-open:rotate-180" aria-hidden="true" />
+                </summary>
+                <div class="max-h-[28rem] overflow-auto">
+                  <table class="min-w-full text-sm">
+                    <thead class="sticky top-0 z-10 bg-gray-50">
+                      <tr class="border-b border-gray-200">
+                        <th v-for="h in ['Alpha (deg)', 'CL', 'CD', 'CDp', 'CDf', 'CM', 'L/D', 'xtr upper', 'xtr lower']" :key="h" scope="col" class="data-label whitespace-nowrap px-3 py-2 text-right">
+                          {{ h }}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-gray-100 bg-white">
+                      <tr
+                        v-for="p in points(s)"
+                        :key="p.alpha"
+                        class="cursor-pointer hover:bg-gray-50"
+                        :class="[p.converged ? 'text-gray-700' : 'bg-warning-50 text-gray-400', p.alpha === selectedAlpha && 'font-semibold']"
+                        :title="p.reason ? `Not converged: ${p.reason}` : undefined"
+                        @click="showAngle(p.alpha)"
+                      >
+                        <td class="num whitespace-nowrap px-3 py-1.5 text-right">
+                          <Icon v-if="!p.converged" name="heroicons:exclamation-triangle" class="mr-1 h-3.5 w-3.5 text-warning-600" aria-label="Not converged" />
+                          {{ p.alpha }}
+                        </td>
+                        <td v-for="([v, d], j) in ([[p.cl, 4], [p.cd, 5], [p.cdp, 5], [p.cdf, 5], [p.cm, 4], [ld(p), 1], [p.xtrUpper, 3], [p.xtrLower, 3]] as const)" :key="j" class="num px-3 py-1.5 text-right">
+                          {{ fmt(p.converged ? v : NaN, d) }}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </details>
             </div>
           </VPanel>
         </template>
