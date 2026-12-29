@@ -29,7 +29,7 @@ const navigation = computed<NavigationItem[]>(() => [
       { title: 'Geometry Compare', to: '/geometry-compare' },
       { divider: true },
       { header: 'Analyze' },
-      { title: 'Numerical Analysis 2D', to: '/tools/numerical-analysis-2d' },
+      { title: 'Numerical Analysis 2D ★', to: '/tools/numerical-analysis-2d' },
       { divider: true },
       { header: 'Generate' },
       { title: 'Upload', to: '/upload' },
