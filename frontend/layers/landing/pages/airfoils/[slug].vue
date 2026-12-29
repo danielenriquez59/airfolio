@@ -21,7 +21,7 @@ const route = useRoute()
 const config = useRuntimeConfig()
 const supportEmail = config.public.supportEmail
 const { fetchAirfoilByName, fetchAircraftUsage, deleteAirfoil, updateAirfoil } = useAirfoils()
-const { downloadLednicer, downloadSelig, downloadOpenVSP } = useAirfoilDownload()
+const { downloadFormats } = useAirfoilDownload()
 const { submitAnalysis } = useAnalysis()
 const { fetchCategories } = useCategories()
 const router = useRouter()
@@ -99,29 +99,12 @@ const coordinateTableData = computed(() => {
   return rows
 })
 
-// Download formats (menu items)
-const downloadFormats = [
-  { value: 'lednicer', text: 'Lednicer', description: 'Upper and lower surfaces listed separately with point counts in the header.' },
-  { value: 'selig', text: 'Selig', description: 'Continuous loop from upper TE around LE to lower TE. Most common format for XFOIL.' },
-  { value: 'openvsp', text: 'OpenVSP AF', description: 'Includes header with symmetry flag and point counts. Used by OpenVSP.' },
-]
-
 // Handle download based on selected format
-const handleDownload = (format: string) => {
+const handleDownload = (format: (typeof downloadFormats)[number]) => {
   if (!airfoil.value) return
   
   try {
-    switch (format) {
-      case 'lednicer':
-        downloadLednicer(airfoil.value)
-        break
-      case 'selig':
-        downloadSelig(airfoil.value)
-        break
-      case 'openvsp':
-        downloadOpenVSP(airfoil.value)
-        break
-    }
+    format.download(airfoil.value)
   } catch (err: any) {
     console.error('Download error:', err)
     alert(err.message || 'Failed to download airfoil')
@@ -574,8 +557,8 @@ useHead({
               </template>
               <VDropdownItem
                 v-for="format in downloadFormats"
-                :key="format.value"
-                @click="handleDownload(format.value)"
+                :key="format.text"
+                @click="handleDownload(format)"
               >
                 <span class="block text-left">
                   <span class="block font-medium text-gray-900">{{ format.text }}</span>

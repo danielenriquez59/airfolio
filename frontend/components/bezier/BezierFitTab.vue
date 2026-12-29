@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { BezierFitResponse, ReparametrizedPoints } from '~/composables/useBezierFit'
-import { reparametrizeBezierPoints, regenerateFittedCurve } from '~/composables/useBezierFit'
+import { exportBezierControlPoints, reparametrizeBezierPoints, regenerateFittedCurve } from '~/composables/useBezierFit'
 import { triggerDownload, sanitizeFilename, buildSeligString, buildLednicerString } from '~/composables/useAirfoilDownload'
 
 interface Props {
@@ -92,27 +92,7 @@ const updateControlPointY = (surface: 'upper' | 'lower', index: number, raw: str
 const exportControlPoints = () => {
   if (!fitResult.value) return
 
-  const lines: string[] = []
-  lines.push(`# Bezier Control Points for ${props.airfoilName}`)
-  lines.push(`# Order: ${fitResult.value.order}`)
-  lines.push(`# Upper max error: ${fitResult.value.upper_max_error_pct.toFixed(4)}% chord`)
-  lines.push(`# Lower max error: ${fitResult.value.lower_max_error_pct.toFixed(4)}% chord`)
-  if (controlPointsEdited.value)
-    lines.push('# Note: control points were edited after the last fit')
-  lines.push('')
-  lines.push('# Upper Surface Control Points')
-  lines.push('# X, Y')
-  fitResult.value.upper_control_points.x.forEach((x, i) => {
-    lines.push(`${x.toFixed(8)}, ${fitResult.value!.upper_control_points.y[i].toFixed(8)}`)
-  })
-  lines.push('')
-  lines.push('# Lower Surface Control Points')
-  lines.push('# X, Y')
-  fitResult.value.lower_control_points.x.forEach((x, i) => {
-    lines.push(`${x.toFixed(8)}, ${fitResult.value!.lower_control_points.y[i].toFixed(8)}`)
-  })
-
-  triggerDownload(lines.join('\n'), `${sanitizeFilename(props.airfoilName)}_bezier_cp.txt`)
+  exportBezierControlPoints(fitResult.value, props.airfoilName, controlPointsEdited.value ? 'control points were edited after the last fit' : undefined)
 }
 
 // Reparametrize points

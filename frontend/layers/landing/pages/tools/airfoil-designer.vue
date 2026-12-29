@@ -3,12 +3,12 @@ import { watch } from 'vue'
 import type { CSTParameters } from '~/composables/useCSTParameters'
 import { fitCSTToGeometry, generateCSTCoordinates } from '~/composables/useCSTParameters'
 import { exportCSTParameters } from '~/composables/useCSTExport'
-import { exportCoordinates } from '~/composables/useNACAExport'
-import { type BezierFitResponse, reparametrizeBezierPoints } from '~/composables/useBezierFit'
+import { sanitizeFilename } from '~/composables/useAirfoilDownload'
+import { type BezierFitResponse, exportBezierControlPoints, reparametrizeBezierPoints } from '~/composables/useBezierFit'
 import type { Database } from '~/types/database.types'
 import { AIRFOIL_FAMILIES, defaultCSTWeights } from '~/utils/airfoilFamilies'
 import { type Conditions, type Design, type DesignSnapshot, MAX_SNAPSHOTS, type Polar, addSnapshot, angleCount, blendCST, cloneParams, isBezier, isUnsaved, parseSavedDesign, polarStats, runKey } from '~/utils/airfoilDesigner'
-import { tabButtonClasses } from '~/layers/ui/utils/buttons'
+import { buttonVariants, tabButtonClasses } from '~/layers/ui/utils/buttons'
 import AirfoilPolarPlots from '~/components/analysis/AirfoilPolarPlots.vue'
 import SparAirfoilSelector from '~/layers/landing/components/spar/SparAirfoilSelector.vue'
 
@@ -20,9 +20,9 @@ definePageMeta({
 
 useSeoMeta({
   title: 'Airfoil Designer - Edit CST Weights or Bezier Control Points and Compare Polars',
-  description: 'Fit CST weights or Bezier curves to an airfoil, change them, and see the effect on lift, drag and moment. Save design snapshots and compare their polars with NeuralFoil or the mfoil panel solver.',
+  description: 'Fit CST weights or Bezier curves to an airfoil, change them, and see the effect on lift, drag and moment. Save design snapshots and compare their polars with NeuralFoil or the NFoil panel solver.',
   ogTitle: 'Airfoil Designer - Edit CST Weights or Bezier Control Points and Compare Polars',
-  ogDescription: 'Fit CST weights or Bezier curves to an airfoil, change them, and compare the polars of each design snapshot with NeuralFoil or mfoil.',
+  ogDescription: 'Fit CST weights or Bezier curves to an airfoil, change them, and compare the polars of each design snapshot with NeuralFoil or NFoil.',
   ogType: 'website',
   twitterCard: 'summary_large_image',
 })
@@ -33,7 +33,7 @@ const STORAGE_KEY = 'airfolio-airfoil-designer'
 const MFOIL_MAX_ANGLES = 100 // same limit as the Numerical Analysis 2D page
 const NEURAL_MAX_ANGLES = 200 // TRANSIENT_MAX_ANGLES in backend/main.py
 const METHODS = [{ key: 'bezier', label: 'Bezier fit' }, { key: 'cst', label: 'CST' }] as const
-const SOLVERS: { key: Solver; label: string }[] = [{ key: 'neural', label: 'NeuralFoil' }, { key: 'mfoil', label: 'mfoil' }]
+const SOLVERS: { key: Solver; label: string }[] = [{ key: 'neural', label: 'NeuralFoil' }, { key: 'mfoil', label: 'NFoil' }]
 
 const config = useRuntimeConfig()
 
@@ -338,10 +338,10 @@ async function runNeural(p: Design, c: Conditions): Promise<Polar> {
 function refusal(s: Solver, c: Conditions) {
   const n = angleCount(c)
   if (s === 'mfoil' && c.mach >= 0.7)
-    return 'mfoil needs a Mach number below 0.7.'
+    return 'NFoil needs a Mach number below 0.7.'
   const max = s === 'mfoil' ? MFOIL_MAX_ANGLES : NEURAL_MAX_ANGLES
   if (n > max)
-    return `That is ${n} angles; ${s === 'mfoil' ? 'mfoil' : 'NeuralFoil'} is limited to ${max}.`
+    return `That is ${n} angles; ${s === 'mfoil' ? 'NFoil' : 'NeuralFoil'} is limited to ${max}.`
   return ''
 }
 
@@ -358,7 +358,7 @@ function runMfoil(p: Design, c: Conditions): Promise<Polar> {
       mach: c.mach,
       ncrit: c.nCrit,
       alphas: Array.from({ length: n }, (_, i) => Math.round((c.alphaStart + i * c.alphaStep) * 1e6) / 1e6),
-      npanel: 120,
+      npanel: 160,
     })
     const stop = watch(mfoil.status, (status) => {
       if (status === 'running')
@@ -368,7 +368,7 @@ function runMfoil(p: Design, c: Conditions): Promise<Polar> {
         return reject(new Error(mfoil.error.value || 'Stopped'))
       const pts = mfoil.points.value.filter(pt => pt.converged)
       if (!pts.length)
-        return reject(new Error('mfoil did not converge at any angle for this shape.'))
+        return reject(new Error('NFoil did not converge at any angle for this shape.'))
       resolve({ alpha: pts.map(pt => pt.alpha), CL: pts.map(pt => pt.cl), CD: pts.map(pt => pt.cd), CM: pts.map(pt => pt.cm) })
     })
   })
@@ -441,11 +441,25 @@ function delta(row: (typeof stats.value)[number], key: (typeof STAT_COLUMNS)[num
   return `${d >= 0 ? '+' : ''}${d.toFixed(digits)}`
 }
 
-const handleExportParameters = () => exportCSTParameters(params.value, 'CST_Airfoil')
-function handleExportSelig() {
-  const name = method.value === 'cst' ? 'CST_Airfoil' : 'Bezier_Airfoil'
-  if (current.value)
-    exportCoordinates(coordinates(current.value, 400), name, name, 'cst', 'selig') // 'cst' only sets the file suffix
+// Snapshot downloads. A cleared name falls back to the default one.
+const { downloadFormats } = useAirfoilDownload()
+const fileName = (s: DesignSnapshot) => s.name.trim() || `Snapshot ${s.id}`
+function snapshotGeometry(s: DesignSnapshot) {
+  const g = coordinates(s.params, 400)
+  return {
+    name: fileName(s),
+    display_name: null,
+    upper_x_coordinates: g.upperX,
+    upper_y_coordinates: g.upperY,
+    lower_x_coordinates: g.lowerX,
+    lower_y_coordinates: g.lowerY,
+  }
+}
+function exportParameters(s: DesignSnapshot) {
+  if (isBezier(s.params))
+    exportBezierControlPoints(s.params, fileName(s), 'max errors are from the last fit; control points may have been edited since')
+  else
+    exportCSTParameters(s.params, sanitizeFilename(fileName(s))) // sanitised: a comma in the name would break the CSV row
 }
 </script>
 
@@ -455,18 +469,7 @@ function handleExportSelig() {
       title="Airfoil Designer"
       subtitle="Change the CST weights or Bezier control points of an airfoil and compare the polars of each design"
       eyebrow="Tools"
-    >
-      <template #actions>
-        <VButton v-if="method === 'cst'" color="light" size="sm" @click="handleExportParameters">
-          <Icon name="heroicons:arrow-down-tray-20-solid" class="h-4 w-4 shrink-0" aria-hidden="true" />
-          Parameters (CSV)
-        </VButton>
-        <VButton color="light" size="sm" :disabled="!current" @click="handleExportSelig">
-          <Icon name="heroicons:arrow-down-tray-20-solid" class="h-4 w-4 shrink-0" aria-hidden="true" />
-          Selig (.dat)
-        </VButton>
-      </template>
-    </PageHeader>
+    />
 
     <!-- Small screens: Geometry first, so the shape stays in view above the sliders. Large: inputs left, results right. -->
     <div class="grid grid-cols-1 gap-6 lg:grid-cols-3 lg:grid-rows-[auto_1fr]">
@@ -504,14 +507,32 @@ function handleExportSelig() {
         >
           <VPanel title="Blend two airfoils" description="Mix two catalog airfoils into a new design.">
             <div class="space-y-3">
-              <p class="text-xs text-gray-500">
-                Blends the CST fits of both airfoils. Raise the weight count for a closer match.
-              </p>
               <SparAirfoilSelector v-model="blendA" input-id="blend-airfoil-a" label="Airfoil A" :show-selection-summary="false" />
               <SparAirfoilSelector v-model="blendB" input-id="blend-airfoil-b" label="Airfoil B" :show-selection-summary="false" />
               <div>
                 <div class="mb-1 flex items-center justify-between gap-3">
-                  <label for="blend-mix" class="text-sm font-medium text-gray-700">Mix</label>
+                  <div class="flex items-center gap-1.5">
+                    <label for="blend-mix" class="text-sm font-medium text-gray-700">Mix</label>
+                    <div class="group relative">
+                      <button
+                        type="button"
+                        class="flex rounded-full text-gray-400 hover:text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+                        aria-label="About the blend"
+                        aria-describedby="blend-tip"
+                      >
+                        <Icon name="heroicons:information-circle" class="h-4 w-4" aria-hidden="true" />
+                      </button>
+                      <!-- Opens rightward from the icon: centred, it would run off the left edge of a phone screen -->
+                      <div
+                        id="blend-tip"
+                        role="tooltip"
+                        class="pointer-events-none absolute -left-2 bottom-full z-10 mb-2 w-64 rounded-lg bg-gray-900 px-3 py-2 text-xs font-normal text-white opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100"
+                      >
+                        Blends the CST fits of both airfoils. Raise the weight count for a closer match.
+                        <div class="absolute left-4 top-full -mt-1 -translate-x-1/2 border-4 border-transparent border-t-gray-900" />
+                      </div>
+                    </div>
+                  </div>
                   <span class="flex items-center gap-1 text-xs text-gray-500">
                     <input
                       id="blend-mix-pct"
@@ -581,7 +602,7 @@ function handleExportSelig() {
         <NACAAnalysisPanel
           :is-loading="isRunning"
           :initial-conditions="lastConditions"
-          description="Runs every shown design under the same flow conditions. Designs already run are not repeated."
+          description="Runs every shown design under the same flow conditions."
           @analyze="handleAnalyze"
         >
           <div class="mb-4 flex items-center justify-between gap-3">
@@ -600,9 +621,6 @@ function handleExportSelig() {
               </button>
             </div>
           </div>
-          <p class="mb-4 text-xs text-gray-500">
-            {{ solver === 'neural' ? 'NeuralFoil: a neural-network model, run on our server. Fast.' : 'mfoil: a viscous panel solver, run in your browser. Slower, Mach below 0.7.' }}
-          </p>
         </NACAAnalysisPanel>
       </div>
 
@@ -614,13 +632,23 @@ function handleExportSelig() {
             Stretch thickness
           </label>
         </template>
-        <AirfoilGeometry
-          :geometries="geometries"
-          :show-legend="false"
-          :aspect-ratio="4"
-          :equal-scale="!stretch"
-          :zoomable="true"
-        />
+        <!-- wrapper divs: swapping the two components directly as the saved state loads breaks the DOM patch -->
+        <div v-if="geometries.length">
+          <AirfoilGeometry
+            :geometries="geometries"
+            :show-legend="false"
+            :aspect-ratio="4"
+            :equal-scale="!stretch"
+            :zoomable="true"
+          />
+        </div>
+        <div v-else>
+          <VStateBlock
+            icon="heroicons:chart-bar"
+            title="No design to show"
+            :description="snapshots.length ? 'Pick an airfoil and run the Bezier fit, or show a snapshot.' : 'Pick an airfoil and run the Bezier fit to start a design.'"
+          />
+        </div>
       </VPanel>
 
       <div class="min-w-0 space-y-6 lg:col-span-2">
@@ -662,6 +690,27 @@ function handleExportSelig() {
                 <Icon name="heroicons:arrow-uturn-left" class="h-4 w-4" aria-hidden="true" />
                 <span class="sr-only sm:not-sr-only">Load</span>
               </VButton>
+              <VDropdown right class="shrink-0">
+                <template #activator>
+                  <VDropdownButton as="button" type="button" :class="buttonVariants({ color: 'light', size: 'sm' })" :aria-label="`Download ${fileName(s)}`">
+                    <Icon name="heroicons:arrow-down-tray" class="h-4 w-4" aria-hidden="true" />
+                    <span class="hidden sm:inline">Download</span>
+                    <Icon name="heroicons:chevron-down" class="hidden h-4 w-4 text-gray-500 sm:block" aria-hidden="true" />
+                  </VDropdownButton>
+                </template>
+                <VDropdownItem v-for="format in downloadFormats" :key="format.text" @click="format.download(snapshotGeometry(s))">
+                  <span class="block text-left">
+                    <span class="block font-medium text-gray-900">{{ format.text }}</span>
+                    <span class="mt-0.5 block text-xs text-gray-500">{{ format.description }}</span>
+                  </span>
+                </VDropdownItem>
+                <VDropdownItem @click="exportParameters(s)">
+                  <span class="block text-left">
+                    <span class="block font-medium text-gray-900">{{ isBezier(s.params) ? 'Bezier control points (TXT)' : 'CST parameters (CSV)' }}</span>
+                    <span class="mt-0.5 block text-xs text-gray-500">{{ isBezier(s.params) ? 'X and Y of the control points of both surfaces.' : 'Upper and lower weights, leading-edge weight and trailing-edge thickness.' }}</span>
+                  </span>
+                </VDropdownItem>
+              </VDropdown>
               <button
                 type="button"
                 class="shrink-0 rounded-md p-1.5 text-gray-400 hover:bg-error-50 hover:text-error-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-error-500"
@@ -778,10 +827,11 @@ function handleExportSelig() {
           The Airfoil Designer shows how a change in shape changes the flow results. Fit CST (Class Shape Transformation)
           weights to an airfoil from the catalog, or fit Bezier curves to it, take a snapshot, then move a weight or a
           control point and run the analysis again. The geometry, the lift, drag and moment polars, and a summary table
-          are drawn for every design together.
+          are drawn for every design together. The download menu of each snapshot gives its coordinates in Lednicer, Selig
+          or OpenVSP AF format, and its CST parameters or Bezier control points.
         </p>
         <p>
-          Two solvers are available: NeuralFoil, a neural-network model, and mfoil, a viscous panel method that runs in
+          Two solvers are available: NeuralFoil, a neural-network model, and NFoil, a viscous panel method that runs in
           your browser. For more airfoil families see the
           <NuxtLink to="/tools/airfoil-generator" class="font-medium text-primary-600 hover:underline">
             Airfoil Generator

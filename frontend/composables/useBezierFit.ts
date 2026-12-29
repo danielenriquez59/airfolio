@@ -1,7 +1,7 @@
 /**
  * Composable for Bezier curve fitting operations
  */
-import { removeDuplicates, sortLowerCoordinates, sortUpperCoordinates } from '~/composables/useAirfoilDownload'
+import { removeDuplicates, sanitizeFilename, sortLowerCoordinates, sortUpperCoordinates, triggerDownload } from '~/composables/useAirfoilDownload'
 
 export interface BezierControlPoints {
   x: number[]
@@ -102,6 +102,27 @@ export function reparametrizeBezierPoints(
     upper: evaluateBezierCurve(fitResponse.upper_control_points, tValues),
     lower: evaluateBezierCurve(fitResponse.lower_control_points, tValues),
   }
+}
+
+/** Download the control points of both surfaces as {name}_bezier_cp.txt */
+export function exportBezierControlPoints(fit: BezierFitResponse, name: string, note?: string) {
+  const rows = (cp: BezierControlPoints) => cp.x.map((x, i) => `${x.toFixed(8)}, ${cp.y[i].toFixed(8)}`)
+  const lines = [
+    `# Bezier Control Points for ${name}`,
+    `# Order: ${fit.order}`,
+    `# Upper max error: ${fit.upper_max_error_pct.toFixed(4)}% chord`,
+    `# Lower max error: ${fit.lower_max_error_pct.toFixed(4)}% chord`,
+    ...(note ? [`# Note: ${note}`] : []),
+    '',
+    '# Upper Surface Control Points',
+    '# X, Y',
+    ...rows(fit.upper_control_points),
+    '',
+    '# Lower Surface Control Points',
+    '# X, Y',
+    ...rows(fit.lower_control_points),
+  ]
+  triggerDownload(lines.join('\n'), `${sanitizeFilename(name)}_bezier_cp.txt`)
 }
 
 export interface CurvatureData {

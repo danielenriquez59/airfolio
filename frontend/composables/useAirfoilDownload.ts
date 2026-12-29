@@ -1,6 +1,7 @@
 import type { Database } from '~/types/database.types'
 
-type Airfoil = Database['public']['Tables']['airfoils']['Row']
+// Only what the writers read, so a design that is not in the catalog can be downloaded too
+type Airfoil = Pick<Database['public']['Tables']['airfoils']['Row'], 'name' | 'display_name' | 'upper_x_coordinates' | 'upper_y_coordinates' | 'lower_x_coordinates' | 'lower_y_coordinates'>
 
 /**
  * Format a number to fixed-width string (8 characters, 6 decimal places)
@@ -266,10 +267,13 @@ export const useAirfoilDownload = () => {
     triggerDownload(content, filename)
   }
 
-  return {
-    downloadLednicer,
-    downloadSelig,
-    downloadOpenVSP,
-  }
+  // Download menu items
+  const downloadFormats = [
+    { text: 'Lednicer', description: 'Upper and lower surfaces listed separately with point counts in the header.', download: downloadLednicer },
+    { text: 'Selig', description: 'Continuous loop from upper TE around LE to lower TE. Most common format for XFOIL.', download: downloadSelig },
+    { text: 'OpenVSP AF', description: 'Includes header with symmetry flag and point counts. Used by OpenVSP.', download: downloadOpenVSP },
+  ]
+
+  return { downloadFormats }
 }
 
