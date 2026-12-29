@@ -5,7 +5,7 @@
 import type { Mfoil } from './types.ts'
 import type { SavedState } from './viscous.ts'
 import { upgrade } from './types.ts'
-import { newMfoil } from './geometry.ts'
+import { TE_info, newMfoil } from './geometry.ts'
 import { solve_inviscid } from './inviscid.ts'
 import { restore_state, save_state, solve_viscous } from './viscous.ts'
 
@@ -21,7 +21,7 @@ export interface MfoilInput {
   mach: number
   ncrit: number
   alphas: number[] // degrees
-  npanel: 120 | 199
+  npanel: number
   model?: 'standard' | 'thick' // 'thick': NFoil's param.upgrade() for thick sections; default 'standard'
 }
 /** One boundary-layer surface, ordered stagnation -> trailing edge */
@@ -32,6 +32,20 @@ export interface MfoilSurface {
   th: number[]
   hk: number[]
   ue: number[]
+}
+/** Singularities of a converged point, for flowField.ts: airfoil nodes, then the wake */
+export interface MfoilFlow {
+  alpha: number // degrees
+  x: number[] // airfoil nodes, lower TE -> LE -> upper TE
+  z: number[]
+  gamma: number[] // vortex strength at the airfoil nodes
+  sigma: number[] // source strength of the airfoil panels, then of the wake panels
+  wakeX: number[]
+  wakeZ: number[]
+  tcp: number // trailing-edge panel: |t x p| and t . p of TE_info
+  tdp: number
+  dispX: number[] // displacement-thickness line: airfoil nodes moved out by ds
+  dispZ: number[]
 }
 export interface MfoilPoint {
   alpha: number
@@ -49,6 +63,7 @@ export interface MfoilPoint {
   cpi: number[]
   upper: MfoilSurface
   lower: MfoilSurface
+  flow?: MfoilFlow // converged points only
 }
 
 // Database surfaces (upper TE -> LE, lower LE -> TE, each including the LE) -> the coords loop for newMfoil:
@@ -82,6 +97,33 @@ export function solve(M: Mfoil): number[] {
   return M.glob.hist
 }
 
+function toFlow(M: Mfoil, alpha: number): MfoilFlow {
+  const { foil: { N, x: X, s: S, t: T }, wake, vsol: { sgn }, post: P } = M
+  const n = M.glob.Nsys
+  const ue = M.glob.U.subarray(3 * n, 4 * n)
+  // sigma_m of nfoil.py: source = d(ds ue)/ds on each panel
+  const sources = (s: Float64Array, i0: number) => Array.from({ length: s.length - 1 }, (_, k) => {
+    const j = i0 + k
+    return (sgn[j + 1] * P.ds[j + 1] * ue[j + 1] - sgn[j] * P.ds[j] * ue[j]) / (s[k + 1] - s[k])
+  })
+  const [,,, tcp, tdp] = TE_info(X)
+  const x = Array.from(X.subarray(0, N))
+  const z = Array.from(X.subarray(N))
+  return {
+    alpha,
+    x,
+    z,
+    gamma: x.map((_, i) => sgn[i] * ue[i]),
+    sigma: [...sources(S, 0), ...sources(wake.s, N)],
+    wakeX: Array.from(wake.x.subarray(0, wake.N)),
+    wakeZ: Array.from(wake.x.subarray(wake.N)),
+    tcp,
+    tdp,
+    dispX: x.map((v, i) => v - T[N + i] * P.ds[i]),
+    dispZ: z.map((v, i) => v + T[i] * P.ds[i]),
+  }
+}
+
 function toPoint(M: Mfoil, alpha: number): MfoilPoint {
   const { N, x: X } = M.foil
   const { post: P, vsol } = M
@@ -107,6 +149,7 @@ function toPoint(M: Mfoil, alpha: number): MfoilPoint {
     cpi: nodes(P.cpi),
     upper: surface(1),
     lower: surface(0),
+    ...(converged ? { flow: toFlow(M, alpha) } : {}),
   }
 }
 
@@ -121,7 +164,7 @@ export function solvePolar(input: MfoilInput, onPoint: (p: MfoilPoint) => void):
   const X = M.foil.x
   for (let i = 1; i < N - 1; i++) {
     if ((X[i] - X[i - 1]) * (X[i + 1] - X[i]) + (X[N + i] - X[N + i - 1]) * (X[N + i + 1] - X[N + i]) < 0)
-      throw new Error(`The ${input.npanel}-panel paneling of this airfoil folds back near x/c = ${X[i].toFixed(3)}; try Smooth airfoil or the other panel count.`)
+      throw new Error(`The ${input.npanel}-panel paneling of this airfoil folds back near x/c = ${X[i].toFixed(3)}; try Smooth airfoil or a different panel count.`)
   }
   setoper(M, { Re: input.reynolds, Ma: input.mach, ncrit: input.ncrit })
   if (input.model === 'thick')

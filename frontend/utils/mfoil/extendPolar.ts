@@ -12,6 +12,16 @@ export interface PolarInput { alpha: number[]; cl: number[]; cd: number[]; cm: n
 export interface ExtendedPolar { alpha: number[]; cl: number[]; cd: number[]; cm: number[]; computed: boolean[]; stall: [number, number]; join: [number, number]; cdmax: [number, number] }
 
 const RAD = Math.PI / 180
+
+// The added points outside the range of the solved angles (solved points can reach past the join)
+export function extrapolatedPoints(e: ExtendedPolar, solved: number[]) {
+  const lo = Math.min(...solved)
+  const hi = Math.max(...solved)
+  return e.alpha
+    .map((alpha, i) => ({ alpha, cl: e.cl[i], cd: e.cd[i], cm: e.cm[i] }))
+    .filter((p, i) => !e.computed[i] && (p.alpha < lo || p.alpha > hi))
+}
+
 const REVERSED_LIFT = 0.9 // lift-slope factor of the attached reversed flow near 180 degrees
 
 // index j of the interval [x[j], x[j+1]) holding q, clamped to the first and last intervals

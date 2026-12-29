@@ -4,9 +4,11 @@ import { AIRFOIL_FAMILIES, type FamilyParams } from '~/utils/airfoilFamilies'
 import SparAirfoilSelector from '~/layers/landing/components/spar/SparAirfoilSelector.vue'
 import AirfoilPolarPlots from '~/components/analysis/AirfoilPolarPlots.vue'
 import MfoilDistributionPlots from '~/components/analysis/MfoilDistributionPlots.vue'
+import MfoilFlowField from '~/components/analysis/MfoilFlowField.vue'
 import { summarizePolar } from '~/composables/useMfoil'
 import { type MfoilSlot, useMfoilRuns } from '~/composables/useMfoilRuns'
-import { extendPolar } from '~/utils/mfoil/extendPolar'
+import { extendPolar, extrapolatedPoints } from '~/utils/mfoil/extendPolar'
+import type { TypedRange } from '~/utils/mfoil/flowField'
 import { smoothAirfoilCST } from '~/composables/useCSTParameters'
 import { sanitizeFilename, triggerDownload } from '~/composables/useAirfoilDownload'
 import NACAParameterEditor from '~/layers/landing/components/naca/NACAParameterEditor.vue'
@@ -127,7 +129,7 @@ const ncrit = ref(9)
 const alphaMin = ref(-4)
 const alphaMax = ref(14)
 const alphaStep = ref(0.5)
-const npanel = ref<120 | 199>(120)
+const npanel = ref(160)
 const model = ref<'standard' | 'thick'>('standard')
 const smooth = ref(false)
 // Shown unless every loaded airfoil is generated; hiding it clears it so a later library airfoil starts raw
@@ -156,6 +158,8 @@ const inputError = computed(() => {
     return 'α min must be less than α max.'
   if (alphaStep.value <= 0)
     return 'α step must be positive.'
+  if (!Number.isInteger(npanel.value) || npanel.value < 80 || npanel.value > 300)
+    return 'Panels must be a whole number from 80 to 300.'
   if (alphas.value.length > MAX_ANGLES)
     return `That is ${alphas.value.length} angles; the limit is ${MAX_ANGLES}.`
   return null
@@ -208,25 +212,27 @@ const visibleSlots = computed(() => slots.value.filter(s => s.visible))
 const firstError = computed(() => slots.value.map(s => s.mfoil.error.value).find(e => e) ?? undefined)
 
 const extend180 = ref(false)
-const polars = computed(() => visibleSlots.value.map((s) => {
+// Every slot, not only the plotted ones: the results table has its own airfoil filter
+const extended = computed(() => slots.value.map((s) => {
   const pts = points(s)
   const c = pts.filter(p => p.converged)
   const data = { name: label(s), color: color(s), alpha: c.map(p => p.alpha), CL: c.map(p => p.cl), CD: c.map(p => p.cd), CM: c.map(p => p.cm) }
   const geom = ranGeometry.get(s.airfoil?.name ?? '')
   // A running polar is still incomplete: extend it once the run ends
   if (!extend180.value || !geom || s.mfoil.status.value === 'running')
-    return { id: s.id, data, warning: null }
+    return { id: s.id, data, extrapolated: [], warning: null }
   try {
     const e = extendPolar(
       { alpha: pts.map(p => p.alpha), cl: pts.map(p => p.cl), cd: pts.map(p => p.cd), cm: pts.map(p => p.cm), converged: pts.map(p => p.converged) },
       { x: [...geom.upperX, ...geom.lowerX], y: [...geom.upperY, ...geom.lowerY] },
     )
-    return { id: s.id, data: { ...data, alpha: e.alpha, CL: e.cl, CD: e.cd, CM: e.cm }, warning: null }
+    return { id: s.id, data: { ...data, alpha: e.alpha, CL: e.cl, CD: e.cd, CM: e.cm }, extrapolated: extrapolatedPoints(e, pts.map(p => p.alpha)), warning: null }
   }
   catch (err: unknown) {
-    return { id: s.id, data, warning: err instanceof Error ? err.message : 'The extension failed' }
+    return { id: s.id, data, extrapolated: [], warning: err instanceof Error ? err.message : 'The extension failed' }
   }
-}).filter(p => p.data.alpha.length))
+}))
+const polars = computed(() => extended.value.filter((p, i) => slots.value[i].visible && p.data.alpha.length))
 const polarData = computed(() => polars.value.map(p => p.data))
 // A zoom window from the other α range would be stale
 const polarPlots = ref<InstanceType<typeof AirfoilPolarPlots> | null>(null)
@@ -250,6 +256,10 @@ const opSeries = computed(() => visibleSlots.value.flatMap((s) => {
   const point = pointAt(s, selectedAlpha.value)
   return point ? [{ id: s.id, name: label(s), color: color(s), point }] : []
 }))
+const flowMode = ref<'velocity' | 'pressure'>('velocity')
+const showBoundaryLayer = ref(true)
+const autoRange = (): TypedRange => ({ min: '', max: '' })
+const flowRange = reactive({ velocity: autoRange(), pressure: autoRange() })
 function showAngle(alpha: number) {
   followLatest.value = false
   pickedAlpha.value = alpha
@@ -299,13 +309,24 @@ const toggleTable = (id: number) => {
   tableHidden.value = tableHidden.value.includes(id) ? tableHidden.value.filter(x => x !== id) : [...tableHidden.value, id]
 }
 const withResults = computed(() => slots.value.filter(s => points(s).length))
+const allHidden = computed(() => !withResults.value.some(s => s.visible))
+const opRows = computed(() => withResults.value.map(s => ({ s, point: pointAt(s, selectedAlpha.value) })))
 const tableSlots = computed(() => withResults.value.filter(s => !tableHidden.value.includes(s.id)))
-const tableRows = computed(() => tableSlots.value.flatMap(s => points(s).map(p => ({ s, p }))))
+// Solved points plus, with the extension on, the extrapolated ones, in alpha order
+function rowsOf(s: MfoilSlot) {
+  const blank = { cdp: Number.NaN, cdf: Number.NaN, xtrUpper: Number.NaN, xtrLower: Number.NaN, converged: null, reason: undefined }
+  const added = extended.value.find(e => e.id === s.id)?.extrapolated ?? []
+  return [
+    ...points(s).map(p => ({ ...p, extrapolated: false })),
+    ...added.map(p => ({ ...p, ...blank, extrapolated: true })),
+  ].sort((a, b) => a.alpha - b.alpha)
+}
+const tableRows = computed(() => tableSlots.value.flatMap(s => rowsOf(s).map(p => ({ s, p }))))
 
 const csvField = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v)
 function downloadCSV() {
-  const head = ['airfoil', 'alpha', 'CL', 'CD', 'CDp', 'CDf', 'CM', 'L/D', 'xtr_upper', 'xtr_lower', 'converged']
-  const rows = tableRows.value.map(({ s, p }) => [csvField(label(s)), ...[p.alpha, p.cl, p.cd, p.cdp, p.cdf, p.cm, ld(p), p.xtrUpper, p.xtrLower, p.converged]
+  const head = ['airfoil', 'alpha', 'CL', 'CD', 'CDp', 'CDf', 'CM', 'L/D', 'xtr_upper', 'xtr_lower', 'converged', ...(extend180.value ? ['extrapolated'] : [])]
+  const rows = tableRows.value.map(({ s, p }) => [csvField(label(s)), ...[p.alpha, p.cl, p.cd, p.cdp, p.cdf, p.cm, ld(p), p.xtrUpper, p.xtrLower, p.converged ?? '', ...(extend180.value ? [p.extrapolated] : [])]
     .map(v => ((typeof v === 'number' && !Number.isFinite(v)) ? '' : String(v)))].join(','))
   const one = tableSlots.value.length === 1 ? tableSlots.value[0].name : null
   const spec = one ? parseNACASpec(one) : null
@@ -488,26 +509,39 @@ function downloadCSV() {
           </div>
 
           <div class="mt-4">
-            <span id="mf-panels" class="mb-1.5 block text-sm font-medium text-gray-700">Panels</span>
-            <div class="grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1" role="radiogroup" aria-labelledby="mf-panels">
-              <button
-                v-for="opt in ([[120, 'fast'], [199, 'fine']] as const)"
-                :key="opt[0]"
-                type="button"
-                role="radio"
-                :aria-checked="npanel === opt[0]"
-                class="justify-center"
-                :class="tabButtonClasses(npanel === opt[0])"
-                @click="npanel = opt[0]"
-              >
-                {{ opt[0] }} <span class="text-gray-500">{{ opt[1] }}</span>
-              </button>
+            <label for="mf-panels" class="mb-1.5 block text-sm font-medium text-gray-700">Panels</label>
+            <div class="w-[calc(50%-0.5rem)]">
+              <VInput id="mf-panels" v-model.number="npanel" type="number" step="10" min="80" max="300" class="num" aria-describedby="mf-panels-help" />
             </div>
+            <p id="mf-panels-help" class="mt-1.5 text-xs text-gray-500">
+              80 to 300. More panels are more accurate but slower.
+            </p>
           </div>
 
           <div class="mt-4">
-            <span id="mf-model" class="mb-1.5 block text-sm font-medium text-gray-700">Boundary-layer model</span>
-            <div class="grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1" role="radiogroup" aria-labelledby="mf-model" aria-describedby="mf-model-help">
+            <div class="mb-1.5 flex items-center gap-1.5">
+              <span id="mf-model" class="text-sm font-medium text-gray-700">Boundary-layer model</span>
+              <div class="group relative">
+                <button
+                  type="button"
+                  class="flex rounded-full text-gray-400 hover:text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+                  aria-label="About the boundary-layer models"
+                  aria-describedby="mf-model-tip"
+                >
+                  <Icon name="heroicons:information-circle" class="h-4 w-4" aria-hidden="true" />
+                </button>
+                <div
+                  id="mf-model-tip"
+                  role="tooltip"
+                  class="pointer-events-none absolute bottom-full left-1/2 z-10 mb-2 w-64 -translate-x-1/2 space-y-1.5 rounded-lg bg-gray-900 px-3 py-2 text-xs font-normal text-white opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100"
+                >
+                  <p><span class="font-semibold">Standard:</span> the XFOIL boundary-layer model. Use it for most airfoils. It tends to overpredict maximum lift on thick sections.</p>
+                  <p><span class="font-semibold">Thick airfoil:</span> RFOIL-based changes for thick sections (about 18 % and up), such as wind-turbine airfoils. It stalls earlier, gives a lower maximum lift and predicts more drag.</p>
+                  <div class="absolute left-1/2 top-full -mt-1 -translate-x-1/2 border-4 border-transparent border-t-gray-900" />
+                </div>
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1" role="radiogroup" aria-labelledby="mf-model">
               <button
                 v-for="opt in ([['standard', 'Standard'], ['thick', 'Thick airfoil']] as const)"
                 :key="opt[0]"
@@ -521,15 +555,32 @@ function downloadCSV() {
                 {{ opt[1] }}
               </button>
             </div>
-            <p id="mf-model-help" class="mt-1.5 text-xs text-gray-500">
-              Thick airfoil: RFOIL-based model for thick sections (about 18 % and up). Stalls earlier and predicts more drag.
-            </p>
           </div>
 
-          <label class="mt-4 flex cursor-pointer items-center gap-2 text-sm font-medium text-gray-700">
-            <input v-model="extend180" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500">
-            Extend polar to ±180°
-          </label>
+          <div class="mt-4 flex items-center gap-1.5">
+            <label class="flex cursor-pointer items-center gap-2 text-sm font-medium text-gray-700">
+              <input v-model="extend180" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500">
+              Extend polar to ±180°
+            </label>
+            <div class="group relative">
+              <button
+                type="button"
+                class="flex rounded-full text-gray-400 hover:text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+                aria-label="About Extend polar to ±180°"
+                aria-describedby="mf-extend-tip"
+              >
+                <Icon name="heroicons:information-circle" class="h-4 w-4" aria-hidden="true" />
+              </button>
+              <div
+                id="mf-extend-tip"
+                role="tooltip"
+                class="pointer-events-none absolute bottom-full left-1/2 z-10 mb-2 w-64 -translate-x-1/2 rounded-lg bg-gray-900 px-3 py-2 text-xs font-normal text-white opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100"
+              >
+                Keeps the computed polar up to shortly after stall and extends it to ±180° with an inclined-plate model. Beyond stall the polar is an empirical extrapolation, not a solution.
+                <div class="absolute left-1/2 top-full -mt-1 -translate-x-1/2 border-4 border-transparent border-t-gray-900" />
+              </div>
+            </div>
+          </div>
 
           <div class="mt-5 border-t border-gray-200 pt-4">
             <VButton v-if="isRunning" type="button" color="light" block @click="stopAll">
@@ -591,7 +642,7 @@ function downloadCSV() {
           </div>
 
           <div class="p-4 sm:p-5">
-            <div v-if="hasResults" class="mb-4 flex flex-wrap gap-2" aria-label="Show airfoils on plots">
+            <div v-if="hasResults && tab === 'polars'" class="mb-4 flex flex-wrap gap-2" aria-label="Show airfoils on plots">
               <button
                 v-for="s in withResults"
                 :key="s.id"
@@ -609,13 +660,10 @@ function downloadCSV() {
             <VStateBlock v-else-if="!hasResults && isRunning" variant="loading" title="Running NFoil" description="Results fill in as each angle finishes." />
             <VStateBlock v-else-if="!hasResults && firstError" variant="error" title="Analysis failed" :description="firstError" />
             <VStateBlock v-else-if="!hasResults" icon="heroicons:chart-bar" title="No results yet" description="Set the flow conditions, then run the viscous polar." />
-            <VStateBlock v-else-if="!withResults.some(s => s.visible)" icon="heroicons:eye-slash" title="All airfoils are hidden" description="Turn an airfoil back on above to plot it." />
+            <VStateBlock v-else-if="allHidden && tab === 'polars'" icon="heroicons:eye-slash" title="All airfoils are hidden" description="Turn an airfoil back on above to plot it." />
             <!-- v-if, not v-show: charts mount when their tab is visible, so canvases never size to zero -->
             <template v-else-if="tab === 'polars'">
-              <div v-if="extend180 && polarData.length" class="mb-4 space-y-1 text-xs">
-                <p class="text-gray-500">
-                  Beyond stall the polar is an empirical extrapolation, not a solution.
-                </p>
+              <div v-if="extend180 && polars.some(p => p.warning)" class="mb-4 space-y-1 text-xs">
                 <template v-for="p in polars" :key="p.id">
                   <p v-if="p.warning" class="text-warning-700" role="status">
                     <span :class="caps(p)">{{ p.data.name }}</span> not extended: {{ p.warning }}
@@ -627,43 +675,105 @@ function downloadCSV() {
             </template>
             <div v-else-if="selectedAlpha !== undefined" class="space-y-4">
               <div class="flex flex-wrap items-center gap-2">
-                <VButton type="button" color="light" size="sm" :disabled="selectedIndex <= 0" aria-label="Previous angle" @click="selectedIndex--">
-                  <Icon name="heroicons:chevron-left" class="h-4 w-4" aria-hidden="true" />
-                </VButton>
-                <span class="num min-w-[4.5rem] text-center text-sm font-medium text-gray-900">
+                <span class="num min-w-[6rem] text-sm font-medium text-gray-900">
                   α = {{ selectedAlpha }}°
                 </span>
-                <VButton type="button" color="light" size="sm" :disabled="selectedIndex >= angles.length - 1" aria-label="Next angle" @click="selectedIndex++">
-                  <Icon name="heroicons:chevron-right" class="h-4 w-4" aria-hidden="true" />
-                </VButton>
+                <div class="flex gap-1">
+                  <VButton type="button" color="light" size="sm" :disabled="selectedIndex <= 0" aria-label="Previous angle" @click="selectedIndex--">
+                    <Icon name="heroicons:chevron-left" class="h-4 w-4" aria-hidden="true" />
+                  </VButton>
+                  <VButton type="button" color="light" size="sm" :disabled="selectedIndex >= angles.length - 1" aria-label="Next angle" @click="selectedIndex++">
+                    <Icon name="heroicons:chevron-right" class="h-4 w-4" aria-hidden="true" />
+                  </VButton>
+                </div>
+                <input
+                  v-model.number="selectedIndex"
+                  type="range"
+                  min="0"
+                  :max="angles.length - 1"
+                  step="1"
+                  class="min-w-[12rem] flex-1 accent-primary-600"
+                  aria-label="Angle of attack"
+                >
                 <VButton v-if="!followLatest && isRunning" type="button" color="light" size="sm" @click="followLatest = true">
                   Follow latest
                 </VButton>
               </div>
-              <input
-                v-model.number="selectedIndex"
-                type="range"
-                min="0"
-                :max="angles.length - 1"
-                step="1"
-                class="w-full accent-primary-600"
-                aria-label="Angle of attack"
-              >
               <ul class="space-y-1 text-sm text-gray-600">
-                <li v-for="o in opSeries" :key="o.id" class="flex flex-wrap items-center gap-x-5 gap-y-1">
+                <li v-for="{ s, point } in opRows" :key="s.id" class="flex flex-wrap items-center gap-x-5 gap-y-1">
                   <span class="flex min-w-0 items-center gap-1.5 font-medium text-gray-900">
-                    <span class="h-2.5 w-2.5 shrink-0 rounded-sm" :style="{ backgroundColor: o.color }" aria-hidden="true" />
-                    <span class="truncate" :class="caps(o)">{{ o.name }}</span>
+                    <button
+                      type="button"
+                      class="shrink-0 rounded p-1 hover:opacity-70 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+                      :class="!s.visible && 'opacity-40'"
+                      :style="{ color: color(s) }"
+                      :aria-pressed="s.visible"
+                      :aria-label="`Show ${label(s)} on plots`"
+                      @click="s.visible = !s.visible"
+                    >
+                      <Icon :name="s.visible ? 'heroicons:eye' : 'heroicons:eye-slash'" class="h-4 w-4" aria-hidden="true" />
+                    </button>
+                    <span class="truncate" :class="[caps(s), !s.visible && 'text-gray-500']">{{ label(s) }}</span>
                   </span>
-                  <VBadge v-if="!o.point.converged" tone="warning">
-                    Not converged
-                  </VBadge>
-                  <span>CL <span class="num text-gray-900">{{ fmt(o.point.converged ? o.point.cl : NaN, 4) }}</span></span>
-                  <span>CD <span class="num text-gray-900">{{ fmt(o.point.converged ? o.point.cd : NaN, 5) }}</span></span>
-                  <span>CM <span class="num text-gray-900">{{ fmt(o.point.converged ? o.point.cm : NaN, 4) }}</span></span>
+                  <template v-if="s.visible">
+                    <VBadge v-if="point && !point.converged" tone="warning">
+                      Not converged
+                    </VBadge>
+                    <span>CL <span class="num text-gray-900">{{ fmt(point?.converged ? point.cl : NaN, 4) }}</span></span>
+                    <span>CD <span class="num text-gray-900">{{ fmt(point?.converged ? point.cd : NaN, 5) }}</span></span>
+                    <span>CM <span class="num text-gray-900">{{ fmt(point?.converged ? point.cm : NaN, 4) }}</span></span>
+                  </template>
                 </li>
               </ul>
-              <MfoilDistributionPlots :series="opSeries" />
+              <VStateBlock v-if="allHidden" icon="heroicons:eye-slash" title="All airfoils are hidden" description="Turn an airfoil back on above to plot it." />
+              <template v-else>
+                <MfoilDistributionPlots :series="opSeries" />
+                <section class="space-y-4 border-t border-gray-200 pt-4" aria-labelledby="mf-flow">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h3 id="mf-flow" class="text-sm font-semibold text-gray-900">
+                      Flow field
+                    </h3>
+                    <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+                      <div class="flex items-center gap-2">
+                        <VSwitch v-model="showBoundaryLayer" name="flow-boundary-layer" sr-text="Boundary layer" />
+                        <span class="text-sm font-medium text-gray-700" aria-hidden="true">Boundary layer</span>
+                      </div>
+                      <div class="flex items-center gap-2" role="group" aria-label="Color range">
+                        <span class="text-sm font-medium text-gray-700" aria-hidden="true">Range</span>
+                        <VInput v-model.number="flowRange[flowMode].min" type="number" step="0.1" size="sm" outer-class="w-20" class="num" placeholder="Min" aria-label="Color range minimum" />
+                        <VInput v-model.number="flowRange[flowMode].max" type="number" step="0.1" size="sm" outer-class="w-20" class="num" placeholder="Max" aria-label="Color range maximum" />
+                        <VButton type="button" color="light" size="sm" aria-label="Automatic color range" @click="flowRange[flowMode] = autoRange()">
+                          Auto
+                        </VButton>
+                      </div>
+                      <div class="flex gap-1 rounded-lg bg-gray-100 p-1" role="group" aria-label="Flow field quantity">
+                        <button
+                          v-for="opt in ([['velocity', 'Velocity'], ['pressure', 'Pressure']] as const)"
+                          :key="opt[0]"
+                          type="button"
+                          :class="tabButtonClasses(flowMode === opt[0])"
+                          :aria-pressed="flowMode === opt[0]"
+                          @click="flowMode = opt[0]"
+                        >
+                          {{ opt[1] }}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  <template v-for="o in opSeries" :key="o.id">
+                    <div v-if="o.point.flow">
+                      <div class="mb-1.5 flex items-center gap-1.5 text-sm font-medium text-gray-900">
+                        <span class="h-2.5 w-2.5 shrink-0 rounded-sm" :style="{ backgroundColor: o.color }" aria-hidden="true" />
+                        <span class="truncate" :class="caps(o)">{{ o.name }}</span>
+                      </div>
+                      <MfoilFlowField :name="o.name" :flow="o.point.flow" :mode="flowMode" :range="flowRange[flowMode]" :boundary-layer="showBoundaryLayer" />
+                    </div>
+                  </template>
+                  <p v-if="!opSeries.some(o => o.point.flow)" class="text-sm text-gray-500">
+                    No converged point at this angle.
+                  </p>
+                </section>
+              </template>
             </div>
           </div>
         </VPanel>
@@ -743,19 +853,21 @@ function downloadCSV() {
                     </thead>
                     <tbody class="divide-y divide-gray-100 bg-white">
                       <tr
-                        v-for="p in points(s)"
+                        v-for="p in rowsOf(s)"
                         :key="p.alpha"
-                        class="cursor-pointer hover:bg-gray-50"
-                        :class="[p.converged ? 'text-gray-700' : 'bg-warning-50 text-gray-400', p.alpha === selectedAlpha && 'font-semibold']"
+                        :class="p.extrapolated ? 'text-gray-500' : ['cursor-pointer hover:bg-gray-50', p.converged ? 'text-gray-700' : 'bg-warning-50 text-gray-400', p.alpha === selectedAlpha && 'font-semibold']"
                         :title="p.reason ? `Not converged: ${p.reason}` : undefined"
-                        @click="showAngle(p.alpha)"
+                        v-on="p.extrapolated ? {} : { click: () => showAngle(p.alpha) }"
                       >
                         <td class="num whitespace-nowrap px-3 py-1.5 text-right">
-                          <Icon v-if="!p.converged" name="heroicons:exclamation-triangle" class="mr-1 h-3.5 w-3.5 text-warning-600" aria-label="Not converged" />
+                          <VBadge v-if="p.extrapolated" class="mr-1 font-sans">
+                            extrapolated
+                          </VBadge>
+                          <Icon v-else-if="!p.converged" name="heroicons:exclamation-triangle" class="mr-1 h-3.5 w-3.5 text-warning-600" aria-label="Not converged" />
                           {{ p.alpha }}
                         </td>
                         <td v-for="([v, d], j) in ([[p.cl, 4], [p.cd, 5], [p.cdp, 5], [p.cdf, 5], [p.cm, 4], [ld(p), 1], [p.xtrUpper, 3], [p.xtrLower, 3]] as const)" :key="j" class="num px-3 py-1.5 text-right">
-                          {{ fmt(p.converged ? v : NaN, d) }}
+                          {{ fmt(p.converged === false ? NaN : v, d) }}
                         </td>
                       </tr>
                     </tbody>

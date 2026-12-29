@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import type { PolarInput } from '../../utils/mfoil/extendPolar.ts'
-import { extendPolar } from '../../utils/mfoil/extendPolar.ts'
+import type { ExtendedPolar, PolarInput } from '../../utils/mfoil/extendPolar.ts'
+import { extendPolar, extrapolatedPoints } from '../../utils/mfoil/extendPolar.ts'
 import { assertClose, loadFixture } from './helpers.ts'
 
 // JSON has no NaN: the exporter writes null
@@ -30,6 +30,18 @@ for (const c of cases) {
     }
   })
 }
+
+describe('extrapolatedPoints', () => {
+  it('adds only points outside the solved range', () => {
+    const v = [1, 2, 3, 4, 5, 6, 7]
+    const e = { alpha: [-180, -6, -4, 0, 4, 6, 180], cl: v, cd: v, cm: v, computed: [false, false, true, true, true, false, false], stall: [0, 0], join: [-4, 4], cdmax: [2, 2] } as ExtendedPolar
+    assert.deepEqual(extrapolatedPoints(e, [-5, -4, 0, 4, 5, 6]), [
+      { alpha: -180, cl: 1, cd: 1, cm: 1 },
+      { alpha: -6, cl: 2, cd: 2, cm: 2 },
+      { alpha: 180, cl: 7, cd: 7, cm: 7 },
+    ])
+  })
+})
 
 describe('extendPolar errors', () => {
   const { input, coords } = cases[0]
