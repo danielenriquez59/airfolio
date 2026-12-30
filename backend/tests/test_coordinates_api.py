@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 import main
 from utils import selig_loop
@@ -168,6 +169,49 @@ def test_transient_analysis_refuses_oversized_requests(monkeypatch, overrides):
     with pytest.raises(HTTPException) as err:
         main.analyze_transient(main.TransientAnalysisRequest(**body))
     assert err.value.status_code == 400 and 'at most' in err.value.detail.lower()
+
+
+def analyze_catalog(alpha_range):
+    main.analyze(main.AnalysisRequest(airfoil_ids=[UUID], conditions={'Re': 1e5, 'alpha_range': alpha_range}))
+
+
+def analyze_flap(alpha_range):
+    main.analyze_control_surface(main.ControlSurfaceAnalysisRequest(
+        airfoil_id=UUID, conditions={'Re': 1e5, 'alpha_range': alpha_range},
+        flap_configs=[{'deflection': 5, 'hinge_point': 0.75}]))
+
+
+@pytest.mark.parametrize('run', [analyze_catalog, analyze_flap])
+@pytest.mark.parametrize('alpha_range, message', [
+    ([-10, 20, 0.1], 'at most'),  # 301 angles
+    ([-10, 10, 0], 'positive'),
+    ([float('nan'), 10, 1], 'not finite'),
+    ([-10, float('inf'), 1], 'not finite'),
+    ([-10, 10, float('inf')], 'not finite'),
+    ([-10, 10, 5e-324], 'not finite'),  # the count overflows
+])
+def test_analysis_refuses_a_bad_alpha_range(monkeypatch, db, run, alpha_range, message):
+    monkeypatch.setattr(main, 'analyze_airfoil', lambda **_: pytest.fail('analysis ran'))
+    with pytest.raises(HTTPException) as err:
+        run(alpha_range)
+    assert err.value.status_code == 400 and message in err.value.detail
+    assert db.tables == []
+
+
+@pytest.mark.parametrize('alpha_range', [[], [0, 1], [0, 1, 1, 1]])
+def test_alpha_range_must_have_three_values(alpha_range):
+    with pytest.raises(ValidationError):  # FastAPI answers 422
+        main.AnalysisConditions(Re=1e5, alpha_range=alpha_range)
+
+
+def test_control_surface_default_range_at_its_smallest_step_is_accepted():
+    main.check_alpha_range(-5, 15, 0.1, main.ANALYSIS_MAX_ANGLES)  # 201 angles
+
+
+@pytest.mark.parametrize('path', ['/api/analyze', '/api/control-surface/analyze'])
+def test_analysis_routes_are_rate_limited(path):
+    route = next(r for r in main.app.routes if r.path == path)
+    assert main.rate_limit in [d.dependency for d in route.dependencies]
 
 
 def test_uploader_can_delete_their_airfoil(monkeypatch):

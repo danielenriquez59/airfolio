@@ -39,6 +39,10 @@ export default defineNuxtConfig({
     // pages are generated as <route>/index.html, which Netlify serves at the slash form without a redirect
     trailingSlash: true,
   },
+  robots: {
+    // every airfoil page links here with its own ?airfoil= query, so crawlers would open it once per airfoil
+    disallow: ['/control-surface'],
+  },
   sitemap: {
     sources: [
       '/api/sitemap-urls',

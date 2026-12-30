@@ -305,7 +305,7 @@ const loadAnalysisData = async () => {
     await normalizeAnalysisResults(results, orderedNames)
   } catch (err: any) {
     console.error('Error loading analysis data:', err)
-    error.value = err.message || 'Failed to load analysis data'
+    error.value = err?.data?.detail || err?.message || 'Failed to load analysis data'
   } finally {
     isLoading.value = false
     progressMessage.value = ''

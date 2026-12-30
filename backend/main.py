@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from collections import Counter
+import math
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -61,6 +62,8 @@ def require_user(authorization: str = Header(default="")) -> str:
 PUBLIC_API_LIMIT = 60  # requests per minute, per client IP
 UPLOADS_PER_DAY = 4  # airfoils per account per rolling 24 hours (admins are exempt)
 TRANSIENT_MAX_ANGLES = 200  # angles of attack per transient analysis request
+# The control-surface page's default range at its minimum 0.1 deg step is 201 angles, and real users run it
+ANALYSIS_MAX_ANGLES = 300  # angles of attack per catalog or control-surface analysis request
 TRANSIENT_MAX_POINTS = 1000  # coordinate points per surface per transient analysis request
 _rate_window = 0
 _rate_hits: Counter = Counter()
@@ -88,12 +91,31 @@ async def rate_limit(request: Request) -> None:
         )
 
 
+def check_alpha_range(start: float, end: float, step: float, max_angles: int) -> None:
+    """Refuse an alpha range that is invalid or has too many angles, before anything is run."""
+    if start >= end:
+        raise HTTPException(status_code=400, detail="alpha_start must be less than alpha_end")
+    if step <= 0:
+        raise HTTPException(status_code=400, detail="alpha_step must be positive")
+    steps = (end - start) / step
+    # a tiny step or a huge range overflows to inf, which int() below cannot convert
+    if not all(map(math.isfinite, (start, end, step, steps))):
+        raise HTTPException(status_code=400, detail="Alpha range is not finite or has too many angles")
+    # same count as angleCount in frontend/utils/airfoilDesigner.ts
+    angles = int(steps + 1e-9) + 1
+    if angles > max_angles:
+        raise HTTPException(
+            status_code=400,
+            detail=f"That is {angles} angles of attack; at most {max_angles} per request"
+        )
+
+
 # Request/Response Models
 class AnalysisConditions(BaseModel):
     """Flow conditions for analysis"""
     Re: float = Field(..., description="Reynolds number")
     Mach: float = Field(default=0.0, description="Mach number")
-    alpha_range: List[float] = Field(..., description="Alpha range: [start, end, step]")
+    alpha_range: List[float] = Field(..., min_items=3, max_items=3, description="Alpha range: [start, end, step]")
     n_crit: Optional[float] = Field(default=None, description="Critical N factor")
     control_surface_fraction: Optional[float] = Field(default=0.0, description="Control surface fraction")
     control_surface_deflection: Optional[float] = Field(default=0.0, description="Control surface deflection")
@@ -296,12 +318,13 @@ def select_in(table: str, columns: str, column: str, values: list) -> list:
     return rows
 
 
-@app.post("/api/analyze", response_model=AnalysisResponse)
+@app.post("/api/analyze", response_model=AnalysisResponse, dependencies=[Depends(rate_limit)])
 def analyze(request: AnalysisRequest):
     """
     Analyze 1..N airfoils: cached results are returned, the rest are run and cached.
     One id returns its polar itself; 2+ ids return polars keyed by airfoil name.
     """
+    check_alpha_range(*request.conditions.alpha_range, ANALYSIS_MAX_ANGLES)
     single = len(request.airfoil_ids) == 1
     if not supabase:
         raise HTTPException(
@@ -642,13 +665,14 @@ def create_airfoil(request: AirfoilCreateRequest, user_id: str = Depends(require
 
 # Control Surface Analysis Endpoint
 
-@app.post("/api/control-surface/analyze", response_model=ControlSurfaceAnalysisResponse)
+@app.post("/api/control-surface/analyze", response_model=ControlSurfaceAnalysisResponse, dependencies=[Depends(rate_limit)])
 def analyze_control_surface(request: ControlSurfaceAnalysisRequest):
     """
     Analyze airfoil with trailing edge flap deflections.
     For each flap configuration, checks cache first, then generates deflected geometry
     and runs analysis if needed.
     """
+    check_alpha_range(*request.conditions.alpha_range, ANALYSIS_MAX_ANGLES)
     try:
         if not supabase:
             raise HTTPException(
@@ -848,24 +872,7 @@ def analyze_transient(request: TransientAnalysisRequest):
                 detail=f"At most {TRANSIENT_MAX_POINTS} points per surface"
             )
 
-        # Validate alpha range
-        if request.alpha_start >= request.alpha_end:
-            raise HTTPException(
-                status_code=400,
-                detail="alpha_start must be less than alpha_end"
-            )
-        if request.alpha_step <= 0:
-            raise HTTPException(
-                status_code=400,
-                detail="alpha_step must be positive"
-            )
-        # same count as angleCount in frontend/utils/airfoilDesigner.ts
-        angles = int((request.alpha_end - request.alpha_start) / request.alpha_step + 1e-9) + 1
-        if angles > TRANSIENT_MAX_ANGLES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"That is {angles} angles of attack; at most {TRANSIENT_MAX_ANGLES} per request"
-            )
+        check_alpha_range(request.alpha_start, request.alpha_end, request.alpha_step, TRANSIENT_MAX_ANGLES)
 
         # Run analysis directly (no caching)
         analysis_results = analyze_airfoil(

@@ -325,7 +325,7 @@ const handleModalSubmit = async (params: {
     showAnalysisModal.value = false
   } catch (err: any) {
     console.error('Error running analysis:', err)
-    analysisError.value = err.message || 'Analysis failed'
+    analysisError.value = err?.data?.detail || err?.message || 'Analysis failed'
   } finally {
     isRunningAnalysis.value = false
   }

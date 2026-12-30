@@ -187,7 +187,7 @@ const handleAnalysis = async () => {
     results.value = response
   } catch (err: any) {
     console.error('Error running control surface analysis:', err)
-    analysisError.value = err.message || 'Analysis failed'
+    analysisError.value = err?.data?.detail || err?.message || 'Analysis failed'
   } finally {
     isAnalyzing.value = false
   }
