@@ -58,18 +58,7 @@ function setNames(names: string[]) {
 }
 
 const picked = ref<Airfoil | null>(null)
-const adding = ref(false)
-watch(picked, (a) => {
-  if (!a)
-    return
-  picked.value = null
-  adding.value = false
-  const names = slots.value.map(s => s.name)
-  if (!names.includes(a.name))
-    setNames([...names, a.name])
-})
 const removeSlot = (s: MfoilSlot) => setNames(slots.value.filter(x => x.id !== s.id).map(x => x.name))
-const pickerOpen = computed(() => !slots.value.length || (adding.value && slots.value.length < MAX_AIRFOILS))
 
 // Airfoil source: the library picker or a NACA / Riblett generator; start values are the generator page's
 type Source = 'library' | NACASpec['kind']
@@ -78,14 +67,15 @@ const source = ref<Source>('library')
 const naca = reactive(structuredClone(Object.fromEntries(Object.entries(SERIES).map(e => [e[0], AIRFOIL_FAMILIES[e[1]].defaults]))) as { [K in keyof typeof SERIES]: FamilyParams[typeof SERIES[K]] })
 const draft = computed(() => {
   const s = source.value
-  return s === 'library' || !pickerOpen.value ? null : nacaSpecAirfoil({ kind: s, params: naca[s] } as NACASpec)
+  return s === 'library' ? picked.value : nacaSpecAirfoil({ kind: s, params: naca[s] } as NACASpec)
 })
+const draftLoaded = computed(() => slots.value.some(s => s.name === draft.value?.name))
 const draftBlocked = computed(() => {
-  if (!draft.value)
-    return null
   if (slots.value.length >= MAX_AIRFOILS)
     return `Limit of ${MAX_AIRFOILS} airfoils.`
-  if (slots.value.some(s => s.name === draft.value!.name))
+  if (!draft.value)
+    return 'Search and select an airfoil to load.'
+  if (draftLoaded.value)
     return 'This airfoil is already loaded.'
   return null
 })
@@ -93,7 +83,7 @@ function addDraft() {
   if (!draft.value || draftBlocked.value)
     return
   setNames([...slots.value.map(s => s.name), draft.value.name])
-  adding.value = false
+  picked.value = null
 }
 
 const label = (s: MfoilSlot) => s.airfoil?.display_name || s.airfoil?.name || s.name
@@ -110,15 +100,15 @@ const geometries = computed(() => [...loaded.value.map(s => ({
   upperY: s.airfoil!.upper_y_coordinates ?? [],
   lowerX: s.airfoil!.lower_x_coordinates ?? [],
   lowerY: s.airfoil!.lower_y_coordinates ?? [],
-})), ...(draft.value
+})), ...((draft.value && !draftLoaded.value)
   ? [{
-      name: draft.value.display_name!,
+      name: draft.value.display_name || draft.value.name,
       color: chartColors.tick,
       dashed: true,
-      upperX: draft.value.upper_x_coordinates!,
-      upperY: draft.value.upper_y_coordinates!,
-      lowerX: draft.value.lower_x_coordinates!,
-      lowerY: draft.value.lower_y_coordinates!,
+      upperX: draft.value.upper_x_coordinates ?? [],
+      upperY: draft.value.upper_y_coordinates ?? [],
+      lowerX: draft.value.lower_x_coordinates ?? [],
+      lowerY: draft.value.lower_y_coordinates ?? [],
     }]
   : [])])
 
@@ -401,57 +391,7 @@ function downloadCSV() {
               </button>
             </li>
           </ul>
-          <VButton
-            v-if="slots.length"
-            type="button"
-            color="light"
-            size="sm"
-            :disabled="slots.length >= MAX_AIRFOILS"
-            :aria-expanded="adding"
-            @click="adding = !adding"
-          >
-            {{ slots.length >= MAX_AIRFOILS ? `Limit of ${MAX_AIRFOILS} airfoils` : '+ Load another airfoil' }}
-          </VButton>
-          <div v-if="pickerOpen" :class="slots.length && 'mt-3'">
-            <div class="mb-3 flex flex-wrap gap-1 rounded-lg bg-gray-100 p-1" role="group" aria-label="Airfoil source">
-              <button
-                v-for="opt in SOURCES"
-                :key="opt[0]"
-                type="button"
-                class="flex-1 justify-center whitespace-nowrap"
-                :class="tabButtonClasses(source === opt[0])"
-                :aria-pressed="source === opt[0]"
-                @click="source = opt[0]"
-              >
-                {{ opt[1] }}
-              </button>
-            </div>
-            <SparAirfoilSelector v-if="source === 'library'" v-model="picked" :show-selection-summary="false" />
-            <template v-else>
-              <NACAParameterEditor
-                embedded
-                :series-type="SERIES[source]"
-                :params="naca[source]"
-                :naca-name="draft?.display_name ?? ''"
-                @update:params="naca[source] = $event"
-              />
-              <VButton
-                type="button"
-                color="primary"
-                size="sm"
-                class="mt-4"
-                :disabled="!!draftBlocked"
-                :aria-describedby="draftBlocked ? 'mf-add-reason' : undefined"
-                @click="addDraft"
-              >
-                Add to analysis
-              </VButton>
-              <p v-if="draftBlocked" id="mf-add-reason" class="mt-2 text-xs text-gray-500">
-                {{ draftBlocked }}
-              </p>
-            </template>
-          </div>
-          <div v-if="showSmooth" class="mt-3 flex items-center gap-1.5">
+          <div v-if="showSmooth" class="flex items-center gap-1.5">
             <label class="flex cursor-pointer items-center gap-2 text-sm font-medium text-gray-700">
               <input v-model="smooth" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500">
               Smooth airfoil
@@ -475,8 +415,50 @@ function downloadCSV() {
               </div>
             </div>
           </div>
+          <!-- wrapper divs: swapping the two components directly breaks the DOM patch -->
           <div v-if="geometries.length" class="mt-4">
             <AirfoilGeometry :geometries="geometries" :aspect-ratio="3" />
+          </div>
+          <div v-else class="mt-4">
+            <VStateBlock icon="heroicons:chart-bar" title="Load an airfoil below to get started" />
+          </div>
+          <div class="mt-4">
+            <div class="mb-3 flex flex-wrap gap-1 rounded-lg bg-gray-100 p-1" role="group" aria-label="Airfoil source">
+              <button
+                v-for="opt in SOURCES"
+                :key="opt[0]"
+                type="button"
+                class="flex-1 justify-center whitespace-nowrap"
+                :class="tabButtonClasses(source === opt[0])"
+                :aria-pressed="source === opt[0]"
+                @click="source = opt[0]"
+              >
+                {{ opt[1] }}
+              </button>
+            </div>
+            <SparAirfoilSelector v-if="source === 'library'" v-model="picked" :show-selection-summary="false" />
+            <NACAParameterEditor
+              v-else
+              embedded
+              :series-type="SERIES[source]"
+              :params="naca[source]"
+              :naca-name="draft?.display_name ?? ''"
+              @update:params="naca[source] = $event"
+            />
+            <VButton
+              type="button"
+              color="primary"
+              size="sm"
+              class="mt-4"
+              :disabled="!!draftBlocked"
+              :aria-describedby="draftBlocked ? 'mf-add-reason' : undefined"
+              @click="addDraft"
+            >
+              Load airfoil
+            </VButton>
+            <p v-if="draftBlocked" id="mf-add-reason" class="mt-2 text-xs text-gray-500">
+              {{ draftBlocked }}
+            </p>
           </div>
         </VPanel>
 
